@@ -1,0 +1,8 @@
+{
+  "name": "FrameQR",
+  "description": "Minimalist image and video sharing with instant direct viewer links, downloadable QR codes, and auto-expiring privacy controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
