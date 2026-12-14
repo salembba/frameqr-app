@@ -14,7 +14,15 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
+const DEFAULT_MAX_FILE_SIZE_BYTES = 2.5 * 1024 * 1024 * 1024; // 2.5 GB (> 1 GB supported)
+const ENV_MAX_BYTES = Number(process.env.MAX_UPLOAD_BYTES);
+const MAX_FILE_SIZE_BYTES =
+  Number.isFinite(ENV_MAX_BYTES) && ENV_MAX_BYTES > 0
+    ? ENV_MAX_BYTES
+    : DEFAULT_MAX_FILE_SIZE_BYTES;
+const DEFAULT_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB chunks (safe for free hosting proxies)
+const MAX_CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB hard cap per chunk
+const CHUNK_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours idle TTL
 const MAX_ALLOWED_VIEWS_CAP = 1_000_000;
 const CLEANUP_INTERVAL_MS = 60 * 1000; // Every minute
 const VIEW_GRANT_TTL_MS = 30 * 60 * 1000; // 30 minutes per counted visit / creator preview
@@ -92,6 +100,27 @@ interface ViewGrant {
   isCreatorPreview: boolean;
 }
 
+interface ChunkUploadSession {
+  uploadId: string;
+  tempFileName: string;
+  tempPath: string;
+  originalName: string;
+  claimedMime: string;
+  claimedKind: MediaKind;
+  extension: string;
+  expectedSize: number;
+  receivedBytes: number;
+  expiresIn: ExpirationKey;
+  maxViews: number | null;
+  creatorId: string | null;
+  verifiedHeader: boolean;
+  detectedMime: string | null;
+  detectedKind: MediaKind | null;
+  writing: boolean;
+  createdAtMs: number;
+  lastActivityMs: number;
+}
+
 class HttpError extends Error {
   statusCode: number;
   code?: string;
@@ -106,6 +135,7 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 const records = new Map<string, MediaRecord>();
 const viewGrants = new Map<string, ViewGrant>();
+const chunkUploads = new Map<string, ChunkUploadSession>();
 let writeChain: Promise<void> = Promise.resolve();
 
 // --- Hashing & ownership helpers ---
@@ -463,8 +493,36 @@ async function permanentlyDeleteMedia(id: string): Promise<boolean> {
   return true;
 }
 
+async function pruneStaleChunkUploads(): Promise<void> {
+  const now = Date.now();
+  for (const [uploadId, session] of chunkUploads.entries()) {
+    if (!session.writing && now - session.lastActivityMs > CHUNK_SESSION_TTL_MS) {
+      chunkUploads.delete(uploadId);
+      await unlinkIfExists(session.tempPath);
+    }
+  }
+
+  // Clean up orphaned .tmp-upload-* files left behind by prior restarts
+  try {
+    const entries = await fsp.readdir(UPLOADS_DIR);
+    const activeTemps = new Set(Array.from(chunkUploads.values()).map((s) => s.tempFileName));
+    for (const name of entries) {
+      if (!name.startsWith('.tmp-upload-') || activeTemps.has(name)) continue;
+      const fullPath = path.resolve(UPLOADS_DIR, name);
+      if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) continue;
+      const stat = await fsp.stat(fullPath).catch(() => null);
+      if (stat && now - stat.mtimeMs > CHUNK_SESSION_TTL_MS) {
+        await unlinkIfExists(fullPath);
+      }
+    }
+  } catch {
+    // Ignore directory scan failures
+  }
+}
+
 async function cleanupExpiredMedia(): Promise<number> {
   pruneExpiredGrants();
+  await pruneStaleChunkUploads();
   const now = Date.now();
   let removedCount = 0;
 
@@ -676,6 +734,7 @@ function buildMediaPayload(
     mediaUrl: `/api/media/${record.id}/raw${query}`,
     downloadUrl: `/api/media/${record.id}/raw${downloadQuery}`,
     qrPngUrl: `/api/media/${record.id}/qr.png`,
+    qrSvgUrl: `/api/media/${record.id}/qr.svg`,
     qrDataUrl: options.qrDataUrl ?? '',
   };
 }
@@ -836,7 +895,65 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+      chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
+    });
+  });
+
+  // Validate website URL and optionally generate QR on the server
+  app.post('/api/qr/website', manageLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'يرجى إدخال رابط موقع صالح.' });
+        return;
+      }
+      const lower = rawUrl.toLowerCase();
+      if (
+        lower.startsWith('javascript:') ||
+        lower.startsWith('data:') ||
+        lower.startsWith('vbscript:') ||
+        lower.startsWith('file:')
+      ) {
+        res.status(400).json({ error: 'رابط غير مسموح به. استخدم http:// أو https:// فقط.' });
+        return;
+      }
+      const candidate = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate);
+      } catch {
+        res.status(400).json({ error: 'صيغة الرابط غير صالحة.' });
+        return;
+      }
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.href.length > 2000) {
+        res.status(400).json({ error: 'يُسمح فقط بروابط الويب الصالحة (http/https).' });
+        return;
+      }
+
+      const qrDataUrl = await QRCode.toDataURL(parsed.href, {
+        type: 'image/png',
+        width: 1024,
+        margin: 4,
+        errorCorrectionLevel: 'H',
+      });
+      const svgString = await QRCode.toString(parsed.href, {
+        type: 'svg',
+        margin: 4,
+        errorCorrectionLevel: 'H',
+      });
+
+      res.json({
+        url: parsed.href,
+        qrDataUrl,
+        svg: svgString,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // =========================================================================
@@ -1038,7 +1155,362 @@ async function startServer(): Promise<void> {
   });
 
   // =========================================================================
-  // Public Upload & Direct Viewer Routes
+  // Streaming Chunked Large-File Upload Routes (> 1 GB Safe on Free Hosting)
+  // =========================================================================
+
+  app.post('/api/uploads/init', uploadLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+      const rawMime = typeof body.mimeType === 'string' ? body.mimeType.toLowerCase().trim() : '';
+      const fileSize = typeof body.fileSize === 'number' ? body.fileSize : Number(body.fileSize);
+
+      if (!rawName || !Number.isFinite(fileSize) || fileSize <= 0) {
+        res.status(400).json({ error: 'بيانات الملف غير مكتملة أو الملف فارغ.' });
+        return;
+      }
+
+      if (fileSize > MAX_FILE_SIZE_BYTES) {
+        const maxGb = (MAX_FILE_SIZE_BYTES / (1024 * 1024 * 1024)).toFixed(1);
+        res.status(413).json({
+          code: 'FILE_TOO_LARGE',
+          error: `يتجاوز الملف الحد الأقصى المسموح به على الخادم (${maxGb} جيجابايت).`,
+        });
+        return;
+      }
+
+      const ext = path.extname(rawName).toLowerCase().trim();
+      if (rawMime === 'image/svg+xml' || ext === '.svg') {
+        res.status(400).json({
+          error:
+            'ملفات SVG محظورة لأسباب أمنية. يرجى رفع صورة أو فيديو بصيغة JPG أو PNG أو WebP أو GIF أو AVIF أو MP4 أو WebM أو MOV.',
+        });
+        return;
+      }
+
+      if (!rawMime.startsWith('image/') && !rawMime.startsWith('video/')) {
+        res.status(400).json({
+          error:
+            'يُسمح برفع الصور ومقاطع الفيديو فقط. المستندات والملفات الصوتية والمضغوطة غير مدعومة.',
+        });
+        return;
+      }
+
+      const spec = ALLOWED_MEDIA[rawMime];
+      if (!spec || !ALL_ALLOWED_EXTENSIONS.has(ext) || !spec.extensions.includes(ext)) {
+        res.status(400).json({
+          error:
+            'صيغة الملف غير مدعومة. الصيغ المسموحة: JPG، JPEG، PNG، WebP، GIF، AVIF، MP4، WebM، MOV.',
+        });
+        return;
+      }
+
+      // Check available disk space before accepting gigabyte-scale uploads
+      try {
+        const stats = await fsp.statfs(UPLOADS_DIR);
+        const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+        const safetyMargin = 64 * 1024 * 1024;
+        if (Number.isFinite(freeBytes) && freeBytes < fileSize + safetyMargin) {
+          const freeMb = Math.max(0, Math.floor(freeBytes / (1024 * 1024)));
+          res.status(507).json({
+            code: 'INSUFFICIENT_STORAGE',
+            error: `المساحة المتاحة على الخادم غير كافية لهذا الملف (المتبقي تقريباً ${freeMb} ميجابايت).`,
+          });
+          return;
+        }
+      } catch {
+        // Continue if filesystem doesn't expose statfs
+      }
+
+      const maxViews = parseMaxViewsInput(body.maxViews);
+      const isNeverExpire =
+        body.neverExpire === true || body.neverExpire === 'true' || body.neverExpire === '1';
+      const rawExpires = typeof body.expiresIn === 'string' ? body.expiresIn.trim() : 'never';
+      const expiresIn: ExpirationKey = isNeverExpire
+        ? 'never'
+        : rawExpires in EXPIRATION_DURATIONS_MS
+          ? (rawExpires as ExpirationKey)
+          : '24h';
+
+      const uploadId = crypto.randomBytes(12).toString('base64url');
+      const safeExt = spec.extensions.includes(ext) ? ext : spec.canonicalExt;
+      const tempFileName = `.tmp-upload-${uploadId}${safeExt}`;
+      const tempPath = path.resolve(UPLOADS_DIR, tempFileName);
+      if (!tempPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'مسار التخزين غير صالح.' });
+        return;
+      }
+
+      await fsp.writeFile(tempPath, Buffer.alloc(0));
+
+      const nowMs = Date.now();
+      chunkUploads.set(uploadId, {
+        uploadId,
+        tempFileName,
+        tempPath,
+        originalName: sanitizeOriginalName(rawName, safeExt),
+        claimedMime: rawMime,
+        claimedKind: spec.kind,
+        extension: safeExt,
+        expectedSize: fileSize,
+        receivedBytes: 0,
+        expiresIn,
+        maxViews,
+        creatorId: extractCreatorId(req),
+        verifiedHeader: false,
+        detectedMime: null,
+        detectedKind: null,
+        writing: false,
+        createdAtMs: nowMs,
+        lastActivityMs: nowMs,
+      });
+
+      res.status(201).json({
+        uploadId,
+        chunkSize: DEFAULT_CHUNK_SIZE_BYTES,
+        maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Stream raw binary chunk straight to disk at exact byte offset (constant minimal RAM)
+  app.put('/api/uploads/:uploadId/chunk', async (req, res, next) => {
+    const uploadId = req.params.uploadId;
+    if (!TOKEN_PATTERN.test(uploadId)) {
+      res.status(404).json({ error: 'جلسة الرفع غير صالحة.' });
+      return;
+    }
+
+    const session = chunkUploads.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'انتهت جلسة الرفع أو تم إلغاؤها.' });
+      return;
+    }
+
+    if (session.writing) {
+      res.status(409).json({ error: 'يوجد جزء قيد الكتابة حالياً لهذه الجلسة.' });
+      return;
+    }
+
+    const offset = Number(req.query.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > session.expectedSize) {
+      res.status(400).json({ error: 'إزاحة الجزء (offset) غير صالحة.' });
+      return;
+    }
+
+    // Allow exact sequential append OR idempotent retry of an interrupted offset <= receivedBytes
+    if (offset > session.receivedBytes) {
+      res.status(409).json({
+        error: 'ترتيب أجزاء الرفع غير متسلسل.',
+        receivedBytes: session.receivedBytes,
+      });
+      return;
+    }
+
+    session.writing = true;
+    session.lastActivityMs = Date.now();
+
+    let handle: fsp.FileHandle | null = null;
+    let chunkBytes = 0;
+    let writePos = offset;
+    let aborted = false;
+
+    try {
+      handle = await fsp.open(session.tempPath, 'r+');
+
+      for await (const rawBuf of req) {
+        const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+        chunkBytes += buf.length;
+
+        if (chunkBytes > MAX_CHUNK_SIZE_BYTES) {
+          aborted = true;
+          throw new HttpError(413, 'حجم الجزء يتجاوز الحد المسموح به للخادم.');
+        }
+
+        if (writePos + buf.length > session.expectedSize) {
+          aborted = true;
+          throw new HttpError(400, 'حجم البيانات المرسلة يتجاوز الحجم المتوقع للملف.');
+        }
+
+        let written = 0;
+        while (written < buf.length) {
+          const result = await handle.write(buf, written, buf.length - written, writePos + written);
+          written += result.bytesWritten;
+        }
+        writePos += buf.length;
+      }
+
+      await handle.close();
+      handle = null;
+
+      if (writePos > session.receivedBytes) {
+        session.receivedBytes = writePos;
+      }
+      session.lastActivityMs = Date.now();
+
+      // Verify media magic bytes as soon as the initial header arrives (reject fake multi-GB files early!)
+      if (!session.verifiedHeader && session.receivedBytes >= 32) {
+        const detected = await detectMediaSignature(session.tempPath);
+        if (!detected || detected.kind !== session.claimedKind) {
+          chunkUploads.delete(uploadId);
+          await unlinkIfExists(session.tempPath);
+          res.status(400).json({
+            error:
+              'محتوى الملف لا يطابق صورة أو فيديو صالحاً. تم إيقاف الرفع فوراً لحماية الخادم.',
+          });
+          return;
+        }
+        session.verifiedHeader = true;
+        session.detectedMime = detected.mimeType;
+        session.detectedKind = detected.kind;
+      }
+
+      res.json({
+        ok: true,
+        receivedBytes: session.receivedBytes,
+      });
+    } catch (err) {
+      if (handle) {
+        await handle.close().catch(() => undefined);
+      }
+      const fsCode = (err as NodeJS.ErrnoException)?.code;
+      if (fsCode === 'ENOSPC') {
+        chunkUploads.delete(uploadId);
+        await unlinkIfExists(session.tempPath);
+        res.status(507).json({
+          code: 'INSUFFICIENT_STORAGE',
+          error: 'نفدت المساحة التخزينية المتاحة على الخادم أثناء رفع الملف.',
+        });
+        return;
+      }
+      if (!aborted && !res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err instanceof HttpError && !res.headersSent) {
+        res.status(err.statusCode).json({ error: err.message });
+      }
+    } finally {
+      if (chunkUploads.has(uploadId)) {
+        session.writing = false;
+      }
+    }
+  });
+
+  app.post('/api/uploads/:uploadId/complete', async (req, res, next) => {
+    const uploadId = req.params.uploadId;
+    if (!TOKEN_PATTERN.test(uploadId)) {
+      res.status(404).json({ error: 'جلسة الرفع غير صالحة.' });
+      return;
+    }
+
+    const session = chunkUploads.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'انتهت جلسة الرفع أو تم إلغاؤها.' });
+      return;
+    }
+
+    if (session.writing) {
+      res.status(409).json({ error: 'لا يزال هناك جزء قيد الكتابة. انتظر لحظة وحاول مجدداً.' });
+      return;
+    }
+
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const stat = await fsp.stat(session.tempPath).catch(() => null);
+      if (!stat || stat.size !== session.expectedSize || session.receivedBytes !== session.expectedSize) {
+        res.status(400).json({
+          error: 'لم تكتمل جميع أجزاء الملف بعد.',
+          receivedBytes: session.receivedBytes,
+          expectedSize: session.expectedSize,
+        });
+        return;
+      }
+
+      const detected = await detectMediaSignature(session.tempPath);
+      if (!detected || detected.kind !== session.claimedKind) {
+        chunkUploads.delete(uploadId);
+        await unlinkIfExists(session.tempPath);
+        res.status(400).json({
+          error:
+            'محتوى الملف لا يطابق صورة أو فيديو صالحاً. يرجى رفع ملف أصلي بصيغة مدعومة.',
+        });
+        return;
+      }
+
+      const mediaId = generateMediaId();
+      const storedName = `${mediaId}${session.extension}`;
+      const finalPath = resolveSafeUploadPath(storedName);
+
+      await fsp.rename(session.tempPath, finalPath);
+      chunkUploads.delete(uploadId);
+
+      const durationMs = EXPIRATION_DURATIONS_MS[session.expiresIn];
+      const now = new Date();
+      const expiresAt = durationMs ? new Date(now.getTime() + durationMs).toISOString() : null;
+      const deleteToken = generateDeleteToken();
+
+      const record: MediaRecord = {
+        id: mediaId,
+        storedName,
+        originalName: session.originalName,
+        mimeType: detected.mimeType,
+        extension: session.extension,
+        kind: detected.kind,
+        size: stat.size,
+        createdAt: now.toISOString(),
+        expiresAt,
+        expiresIn: session.expiresIn,
+        currentViews: 0,
+        maxViews: session.maxViews,
+        status: 'active',
+        deletedAt: null,
+        createdByCreator: session.creatorId !== null,
+        creatorIdHash: session.creatorId ? hashToken(session.creatorId) : null,
+        deleteTokenHash: hashToken(deleteToken),
+      };
+
+      records.set(mediaId, record);
+      await persistDataStore();
+
+      const origin = resolvePublicOrigin(req);
+      const viewerUrl = `${origin}/v/${mediaId}`;
+      const qrDataUrl = await generateQrDataUrl(viewerUrl);
+      const previewGrant = issueViewGrant(mediaId, true);
+
+      res.status(201).json({
+        ...buildMediaPayload(record, origin, { qrDataUrl, grantToken: previewGrant }),
+        deleteToken,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/uploads/:uploadId', async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const uploadId = req.params.uploadId;
+      if (!TOKEN_PATTERN.test(uploadId)) {
+        res.status(404).json({ error: 'جلسة الرفع غير صالحة.' });
+        return;
+      }
+      const session = chunkUploads.get(uploadId);
+      if (session) {
+        chunkUploads.delete(uploadId);
+        await unlinkIfExists(session.tempPath);
+      }
+      res.json({ cancelled: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // Public Single-Request Upload & Direct Viewer Routes
   // =========================================================================
 
   app.post(
@@ -1356,6 +1828,41 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Downloadable vector SVG QR code pointing to /v/:id
+  app.get('/api/media/:id/qr.svg', async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      if (!ID_PATTERN.test(id)) {
+        res.status(404).json({ error: 'الملف غير موجود.' });
+        return;
+      }
+      const record = records.get(id);
+      if (!record || record.status === 'deleted' || isExpired(record)) {
+        res.status(404).json({ error: 'الملف غير موجود أو منتهي الصلاحية.' });
+        return;
+      }
+
+      const origin = resolvePublicOrigin(req);
+      const viewerUrl = `${origin}/v/${record.id}`;
+      const svgString = await QRCode.toString(viewerUrl, {
+        type: 'svg',
+        margin: 4,
+        errorCorrectionLevel: 'M',
+        color: {
+          dark: '#0b0f0d',
+          light: '#ffffff',
+        },
+      });
+
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="frameqr-${record.id}.svg"`);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(svgString);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Per-file owner-token permanent media deletion (works from any device with the delete key)
   app.delete('/api/media/:id', deleteLimiter, async (req, res, next) => {
     try {
@@ -1431,8 +1938,9 @@ async function startServer(): Promise<void> {
 
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
+        const maxGb = (MAX_FILE_SIZE_BYTES / (1024 * 1024 * 1024)).toFixed(1);
         res.status(413).json({
-          error: 'يتجاوز الملف الحد الأقصى المسموح به (100 ميجابايت). يرجى اختيار ملف أصغر.',
+          error: `يتجاوز الملف الحد الأقصى المسموح به (${maxGb} جيجابايت). يرجى اختيار ملف أصغر.`,
         });
         return;
       }
@@ -1457,9 +1965,11 @@ async function startServer(): Promise<void> {
     res.status(500).json({ error: 'حدث خطأ غير متوقع أثناء معالجة الطلب.' });
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`FrameQR listening on http://0.0.0.0:${PORT}`);
   });
+  // Allow long-running >1 GB streaming uploads/downloads without Node premature timeouts
+  server.requestTimeout = 0;
 }
 
 void startServer();
