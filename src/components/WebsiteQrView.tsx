@@ -1,18 +1,20 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
-  ArrowUpLeft,
+  Bookmark,
+  BookmarkCheck,
   Check,
   Copy,
   Download,
   FileCode2,
+  FolderOpen,
   Link2,
-  QrCode,
   RotateCcw,
+  Share2,
   X,
 } from 'lucide-react';
-import { copyToClipboard, getCreatorId } from '../lib/media.ts';
+import { copyToClipboard } from '../lib/media.ts';
 import { PLATFORMS, detectPlatformFromUrl, getPlatformSpec } from '../lib/platforms.ts';
 import type { PlatformSpec } from '../lib/platforms.ts';
 import {
@@ -28,10 +30,24 @@ import {
   renderStyledQrPngBlob,
 } from '../lib/qrRenderer.ts';
 import type { QrEyeStyle, QrModuleStyle, QrStyleOptions } from '../lib/qrRenderer.ts';
+import {
+  buildStatelessQrShareUrl,
+  deleteVaultQr,
+  deriveDefaultTitle,
+  encodeQrHashToken,
+  listVaultQrs,
+  sanitizeQrStyle,
+  saveQrToVault,
+} from '../lib/qrVault.ts';
+import type { VaultQrRecord } from '../lib/qrVault.ts';
+import { SavedQrsDrawer } from './SavedQrsDrawer.tsx';
 
 interface WebsiteQrViewProps {
   initialUrl?: string;
+  initialTitle?: string;
+  initialStyle?: QrStyleOptions;
   savedQrId?: string;
+  restoredFromHash?: boolean;
 }
 
 const MODULE_STYLES: readonly { value: QrModuleStyle; label: string }[] = [
@@ -138,88 +154,33 @@ function PlatformSvgIcon({
   );
 }
 
-export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps) {
+export function WebsiteQrView({
+  initialUrl = '',
+  initialTitle = '',
+  initialStyle,
+  savedQrId,
+  restoredFromHash = false,
+}: WebsiteQrViewProps) {
   const [urlInput, setUrlInput] = useState(initialUrl || 'https://example.com');
-  const [style, setStyle] = useState<QrStyleOptions>(DEFAULT_QR_STYLE);
+  const [titleInput, setTitleInput] = useState(initialTitle);
+  const [style, setStyle] = useState<QrStyleOptions>(() =>
+    initialStyle ? sanitizeQrStyle(initialStyle) : DEFAULT_QR_STYLE
+  );
+  const [activeVaultId, setActiveVaultId] = useState<string | undefined>(undefined);
   const [downloadingPng, setDownloadingPng] = useState(false);
   const [copiedSvg, setCopiedSvg] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
-  const [savedResult, setSavedResult] = useState<{ id: string; qrUrl: string } | null>(null);
+  const [savedToast, setSavedToast] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [copiedSavedLink, setCopiedSavedLink] = useState(false);
-  const [loadingSaved, setLoadingSaved] = useState(Boolean(savedQrId));
   const [savedLoadError, setSavedLoadError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!savedQrId) return;
-    let mounted = true;
-    async function loadSaved() {
-      try {
-        const res = await fetch(`/api/qr/${savedQrId}`, { cache: 'no-store' });
-        const data = (await res.json().catch(() => null)) as {
-          targetUrl?: string;
-          styleConfig?: QrStyleOptions;
-          error?: string;
-        } | null;
-        if (!mounted) return;
-        if (!res.ok || !data?.targetUrl) {
-          setSavedLoadError(data?.error || 'تعذّر تحميل رمز QR المحفوظ.');
-          setLoadingSaved(false);
-          return;
-        }
-        setUrlInput(data.targetUrl);
-        if (data.styleConfig && typeof data.styleConfig === 'object') {
-          setStyle((prev) => ({ ...prev, ...data.styleConfig }));
-        }
-      } catch {
-        if (mounted) setSavedLoadError('تعذّر الاتصال بالخادم.');
-      } finally {
-        if (mounted) setLoadingSaved(false);
-      }
-    }
-    void loadSaved();
-    return () => {
-      mounted = false;
-    };
-  }, [savedQrId]);
-
-  const handleSaveQr = async () => {
-    if (!urlCheck.url || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const res = await fetch('/api/qr', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Creator-Id': getCreatorId(),
-        },
-        body: JSON.stringify({
-          url: urlCheck.url,
-          title: urlInput,
-          styleConfig: style,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        id?: string;
-        qrUrl?: string;
-        error?: string;
-      } | null;
-      if (!res.ok || !data?.id || !data?.qrUrl) {
-        setSaveError(data?.error || 'تعذّر حفظ رمز QR.');
-        setSaving(false);
-        return;
-      }
-      setSavedResult({ id: data.id, qrUrl: data.qrUrl });
-    } catch {
-      setSaveError('حدث خطأ في الاتصال أثناء الحفظ.');
-    } finally {
-      setSaving(false);
-    }
-  };
+  const [vaultItems, setVaultItems] = useState<VaultQrRecord[]>([]);
+  const [loadingVault, setLoadingVault] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const urlCheck = useMemo(() => normalizeAndValidateWebsiteUrl(urlInput), [urlInput]);
   const detectedPlatform = useMemo(
@@ -245,8 +206,130 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
   }, [svgMarkup]);
 
+  const statelessShareUrl = useMemo(() => {
+    if (!urlCheck.url) return '';
+    return buildStatelessQrShareUrl({
+      targetUrl: urlCheck.url,
+      title: titleInput,
+      styleConfig: style,
+    });
+  }, [style, titleInput, urlCheck.url]);
+
+  const refreshVault = useCallback(async () => {
+    setLoadingVault(true);
+    try {
+      const items = await listVaultQrs();
+      setVaultItems(items);
+    } finally {
+      setLoadingVault(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshVault();
+  }, [refreshVault]);
+
+  useEffect(() => {
+    if (!savedQrId) return;
+    const qrId = savedQrId;
+    let mounted = true;
+    async function loadSaved() {
+      try {
+        const res = await fetch(`/api/qr/${encodeURIComponent(qrId)}`, { cache: 'no-store' });
+        const data = (await res.json().catch(() => null)) as {
+          title?: string;
+          targetUrl?: string;
+          styleConfig?: QrStyleOptions;
+          error?: string;
+        } | null;
+        if (!mounted) return;
+        if (!res.ok || !data?.targetUrl) {
+          setSavedLoadError(data?.error || 'تعذّر تحميل رمز QR المحفوظ.');
+          return;
+        }
+        setUrlInput(data.targetUrl);
+        if (data.title) {
+          setTitleInput(data.title);
+        }
+        if (data.styleConfig && typeof data.styleConfig === 'object') {
+          setStyle(sanitizeQrStyle(data.styleConfig));
+        }
+      } catch {
+        if (mounted) setSavedLoadError('تعذّر الاتصال بالخادم.');
+      }
+    }
+    void loadSaved();
+    return () => {
+      mounted = false;
+    };
+  }, [savedQrId]);
+
+  const syncUrlHashSilently = useCallback(
+    (targetUrl: string, title: string, qrStyle: QrStyleOptions) => {
+      if (typeof window === 'undefined') return;
+      if (window.location.pathname === '/website-qr' || window.location.hash.includes('q=')) {
+        const token = encodeQrHashToken({ targetUrl, title, styleConfig: qrStyle });
+        const nextHash = `#q=${token}`;
+        if (window.location.hash !== nextHash) {
+          window.history.replaceState(null, '', `${window.location.pathname}${nextHash}`);
+        }
+      }
+    },
+    []
+  );
+
+  // Keep URL hash synced silently when editing on /website-qr or when restored from #q=
+  useEffect(() => {
+    if (!urlCheck.url) return;
+    const timer = window.setTimeout(() => {
+      syncUrlHashSilently(urlCheck.url!, titleInput, style);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [style, syncUrlHashSilently, titleInput, urlCheck.url]);
+
+  const persistQuietlyToVault = useCallback(async () => {
+    if (!urlCheck.url) return null;
+    const saved = await saveQrToVault({
+      id: activeVaultId,
+      title: deriveDefaultTitle(urlCheck.url, titleInput),
+      targetUrl: urlCheck.url,
+      qrStyleConfig: style,
+      thumbnailDataUrl: svgDataUri || undefined,
+    });
+    setActiveVaultId(saved.id);
+    setVaultItems((prev) => [saved, ...prev.filter((item) => item.id !== saved.id)]);
+    return saved;
+  }, [activeVaultId, style, svgDataUri, titleInput, urlCheck.url]);
+
+  const handleSaveQr = async () => {
+    if (!urlCheck.url || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await persistQuietlyToVault();
+      syncUrlHashSilently(urlCheck.url, titleInput, style);
+      setSavedToast(true);
+      window.setTimeout(() => setSavedToast(false), 2600);
+    } catch (err) {
+      setSaveError((err as Error).message || 'تعذّر حفظ رمز QR في الخزنة المحلية.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!urlCheck.url || !statelessShareUrl) return;
+    syncUrlHashSilently(urlCheck.url, titleInput, style);
+    const ok = await copyToClipboard(statelessShareUrl);
+    if (ok) {
+      setCopiedShareLink(true);
+      window.setTimeout(() => setCopiedShareLink(false), 2200);
+    }
+  };
+
   const handleSelectDestination = (platform: PlatformSpec) => {
     setExportError(null);
+    setActiveVaultId(undefined);
     const trimmed = urlInput.trim();
     const isPresetOrDefault =
       !trimmed ||
@@ -266,6 +349,7 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
     try {
       const pngBlob = await renderStyledQrPngBlob(urlCheck.url, style, 1024);
       downloadBlob(pngBlob, 'frameqr-website.png');
+      void persistQuietlyToVault().catch(() => undefined);
     } catch {
       setExportError('تعذّر تصدير ملف PNG حالياً. جرّب تحميل نسخة SVG أو المحاولة مجدداً.');
     } finally {
@@ -278,6 +362,7 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
     setExportError(null);
     const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
     downloadBlob(blob, 'frameqr-website.svg');
+    void persistQuietlyToVault().catch(() => undefined);
   };
 
   const handleCopySvg = async () => {
@@ -308,22 +393,75 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
 
   const handleResetStyle = () => {
     setStyle(DEFAULT_QR_STYLE);
+    setActiveVaultId(undefined);
     setExportError(null);
+  };
+
+  const handleReloadVaultItem = (item: VaultQrRecord) => {
+    setUrlInput(item.targetUrl);
+    setTitleInput(item.title);
+    setStyle(sanitizeQrStyle(item.qrStyleConfig));
+    setActiveVaultId(item.id);
+    setSaveError(null);
+    setExportError(null);
+    syncUrlHashSilently(item.targetUrl, item.title, item.qrStyleConfig);
+    setDrawerOpen(false);
+  };
+
+  const handleDeleteVaultItem = async (id: string) => {
+    await deleteVaultQr(id);
+    setVaultItems((prev) => prev.filter((item) => item.id !== id));
+    if (activeVaultId === id) {
+      setActiveVaultId(undefined);
+    }
   };
 
   const hasContrastWarning = contrast.isLowContrast || contrast.isInverted;
 
   return (
     <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 py-8 sm:px-8 sm:py-12">
-      {/* Page Heading */}
-      <div className="max-w-2xl">
-        <h1 className="font-display text-2xl sm:text-[2rem] font-semibold leading-tight tracking-tight text-[#f3f7f5] [text-wrap:balance]">
-          مولّد رموز QR للروابط والمواقع
-        </h1>
-        <p className="mt-2.5 text-sm sm:text-[15px] leading-relaxed text-[#9fb0a7] max-w-[58ch]">
-          أدخل رابط موقع أو اختر منصة وخصّص الألوان والوحدات والشارة الوسطية بمستوى تصحيح أخطاء (H)، ثم حمّله بصيغة PNG أو SVG.
-        </p>
+      {/* Page Heading + Saved Vault Drawer Trigger */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div className="max-w-2xl">
+          <h1 className="font-display text-2xl sm:text-[2rem] font-semibold leading-tight tracking-tight text-[#f3f7f5] [text-wrap:balance]">
+            مولّد رموز QR للروابط والمواقع
+          </h1>
+          <p className="mt-2.5 text-sm sm:text-[15px] leading-relaxed text-[#9fb0a7] max-w-[58ch]">
+            أدخل رابط موقع أو اختر منصة وخصّص الألوان والوحدات والشارة الوسطية، ثم احفظه محلياً أو شاركه عبر الرابط الدائم بين الأجهزة.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(true)}
+          className="inline-flex min-h-[40px] w-fit items-center gap-2 rounded-lg border border-[#2d3f36] bg-[#111714] px-3.5 py-2 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors whitespace-nowrap shrink-0"
+        >
+          <FolderOpen className="h-4 w-4 text-[#10b981]" aria-hidden="true" />
+          <span>المحفوظات</span>
+          <span
+            dir="ltr"
+            className="font-mono text-xs tabular-nums text-[#9fb0a7]"
+          >
+            ({vaultItems.length})
+          </span>
+        </button>
       </div>
+
+      {restoredFromHash && (
+        <div
+          role="status"
+          className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#10b981]/35 bg-[#10b981]/[0.07] px-4 py-2.5 text-xs text-[#d1fae5]"
+        >
+          <span>تمت استعادة تصميم رمز QR والرابط تلقائياً من رابط المشاركة.</span>
+          <button
+            type="button"
+            onClick={() => void handleSaveQr()}
+            className="font-semibold text-[#34d399] hover:underline whitespace-nowrap"
+          >
+            حفظ في محفوظات هذا الجهاز
+          </button>
+        </div>
+      )}
 
       {/* Balanced 2-Column Workspace */}
       <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
@@ -410,6 +548,25 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
                   </button>
                 );
               })}
+            </div>
+
+            {/* Optional QR Title */}
+            <div className="mt-3">
+              <label htmlFor="website-title-input" className="block text-xs font-medium text-[#9fb0a7]">
+                عنوان الرمز (اختياري)
+              </label>
+              <input
+                id="website-title-input"
+                type="text"
+                maxLength={120}
+                value={titleInput}
+                onChange={(e) => {
+                  setTitleInput(e.target.value);
+                  setActiveVaultId(undefined);
+                }}
+                placeholder="مثال: صفحتي الرسمية أو رابط المتجر"
+                className="mt-1.5 min-h-[40px] w-full rounded-xl border border-[#25332c] bg-[#0b0f0d] px-3.5 py-2 text-xs sm:text-sm text-[#f3f7f5] placeholder:text-[#5c6d64] focus:border-[#10b981] focus:outline-none"
+              />
             </div>
 
             {urlCheck.error && (
@@ -710,116 +867,112 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
           )}
 
           {savedLoadError && (
-            <div role="alert" className="mb-4 rounded-xl border border-red-500/35 bg-[#241315] p-3 text-xs text-red-200">
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-red-500/35 bg-[#241315] p-3 text-xs text-red-200"
+            >
               {savedLoadError}
             </div>
           )}
 
-          {savedResult ? (
-            <div className="mt-6 rounded-xl border border-[#10b981]/40 bg-[#10b981]/10 p-4 text-center">
-              <p className="font-display text-sm font-semibold text-[#34d399]">
-                تم حفظ رمز QR في السحابة بنجاح!
-              </p>
-              <p className="mt-1 text-xs text-[#9fb0a7]">
-                هذا الرابط دائم ويمكن فتحه من أي جهاز أو علامة تبويب:
-              </p>
-              <div className="mt-3 flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  dir="ltr"
-                  value={savedResult.qrUrl}
-                  className="w-full rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-1.5 font-mono text-xs text-[#f3f7f5]"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const ok = await copyToClipboard(savedResult.qrUrl);
-                    if (ok) {
-                      setCopiedSavedLink(true);
-                      window.setTimeout(() => setCopiedSavedLink(false), 2000);
-                    }
-                  }}
-                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#10b981] px-3 py-1.5 text-xs font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors whitespace-nowrap shrink-0"
-                >
-                  {copiedSavedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedSavedLink ? 'تم' : 'نسخ'}</span>
-                </button>
-              </div>
-              <div className="mt-3 flex justify-center gap-2">
-                <a
-                  href={savedResult.qrUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs text-[#34d399] hover:underline"
-                >
-                  <span>فتح الرابط</span>
-                  <ArrowUpLeft className="h-3.5 w-3.5" />
-                </a>
-                <span className="text-[#76887e]" aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={() => setSavedResult(null)}
-                  className="text-xs text-[#9fb0a7] hover:text-[#f3f7f5]"
-                >
-                  تعديل / إنشاء جديد
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="mt-6 space-y-2.5">
+          <div className="mt-6 space-y-2.5">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 disabled={!urlCheck.url || saving}
                 onClick={() => void handleSaveQr()}
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-[#10b981] bg-[#10b981]/15 px-4 py-2.5 text-sm font-semibold text-[#34d399] hover:bg-[#10b981]/25 transition-colors disabled:opacity-50 whitespace-nowrap"
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-[#10b981] bg-[#10b981]/15 px-3 py-2.5 text-xs sm:text-sm font-semibold text-[#34d399] hover:bg-[#10b981]/25 transition-colors disabled:opacity-50 whitespace-nowrap"
               >
-                <QrCode className="h-4 w-4" aria-hidden="true" />
-                <span>{saving ? 'جارٍ الحفظ في السحابة…' : 'حفظ رمز QR في السحابة'}</span>
+                {savedToast ? (
+                  <>
+                    <BookmarkCheck className="h-4 w-4" aria-hidden="true" />
+                    <span>تم الحفظ</span>
+                  </>
+                ) : (
+                  <>
+                    <Bookmark className="h-4 w-4" aria-hidden="true" />
+                    <span>{saving ? 'جارٍ الحفظ…' : 'حفظ رمز QR'}</span>
+                  </>
+                )}
               </button>
 
               <button
                 type="button"
-                disabled={!urlCheck.url || downloadingPng}
-                onClick={() => void handleDownloadPng()}
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+                disabled={!urlCheck.url}
+                onClick={() => void handleCopyShareLink()}
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2.5 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
               >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                <span>{downloadingPng ? 'جارٍ تصدير PNG…' : 'تحميل PNG'}</span>
+                {copiedShareLink ? (
+                  <>
+                    <Check className="h-4 w-4 text-[#34d399]" aria-hidden="true" />
+                    <span className="text-[#34d399]">تم نسخ الرابط</span>
+                  </>
+                ) : (
+                  <>
+                    <Share2 className="h-4 w-4" aria-hidden="true" />
+                    <span>نسخ رابط المشاركة</span>
+                  </>
+                )}
               </button>
+            </div>
 
-              <div className="grid grid-cols-2 gap-2">
+            {savedToast && (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-2 rounded-lg border border-[#10b981]/35 bg-[#10b981]/10 px-3 py-2 text-xs text-[#d1fae5]"
+              >
+                <span>تم الحفظ بصمت في المتصفح</span>
                 <button
                   type="button"
-                  disabled={!svgMarkup}
-                  onClick={handleDownloadSvg}
-                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+                  onClick={() => setDrawerOpen(true)}
+                  className="font-semibold text-[#34d399] hover:underline whitespace-nowrap"
                 >
-                  <FileCode2 className="h-4 w-4" aria-hidden="true" />
-                  <span>تحميل SVG</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!svgMarkup}
-                  onClick={() => void handleCopySvg()}
-                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5] transition-colors disabled:opacity-50 whitespace-nowrap"
-                >
-                  {copiedSvg ? (
-                    <>
-                      <Check className="h-4 w-4 text-[#34d399]" aria-hidden="true" />
-                      <span className="text-[#34d399]">تم النسخ</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-4 w-4" aria-hidden="true" />
-                      <span>نسخ SVG</span>
-                    </>
-                  )}
+                  عرض المحفوظات
                 </button>
               </div>
+            )}
+
+            <button
+              type="button"
+              disabled={!urlCheck.url || downloadingPng}
+              onClick={() => void handleDownloadPng()}
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <Download className="h-4 w-4" aria-hidden="true" />
+              <span>{downloadingPng ? 'جارٍ تصدير PNG…' : 'تحميل PNG'}</span>
+            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={!svgMarkup}
+                onClick={handleDownloadSvg}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                <FileCode2 className="h-4 w-4" aria-hidden="true" />
+                <span>تحميل SVG</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!svgMarkup}
+                onClick={() => void handleCopySvg()}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5] transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                {copiedSvg ? (
+                  <>
+                    <Check className="h-4 w-4 text-[#34d399]" aria-hidden="true" />
+                    <span className="text-[#34d399]">تم النسخ</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                    <span>نسخ SVG</span>
+                  </>
+                )}
+              </button>
             </div>
-          )}
+          </div>
 
           {saveError && (
             <p role="alert" className="mt-3 text-center text-xs text-red-300">
@@ -828,6 +981,15 @@ export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps
           )}
         </section>
       </div>
+
+      <SavedQrsDrawer
+        open={drawerOpen}
+        items={vaultItems}
+        loading={loadingVault}
+        onClose={() => setDrawerOpen(false)}
+        onReloadItem={handleReloadVaultItem}
+        onDeleteItem={handleDeleteVaultItem}
+      />
     </main>
   );
 }

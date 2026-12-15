@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Header } from './components/Header.tsx';
 import type { MainTab } from './components/Header.tsx';
 import { ManageLinksView } from './components/ManageLinksView.tsx';
@@ -7,6 +7,7 @@ import { ShareResultView } from './components/ShareResultView.tsx';
 import { UploadView } from './components/UploadView.tsx';
 import { WebsiteQrView } from './components/WebsiteQrView.tsx';
 import type { MediaItem, UploadedMediaItem } from './lib/media.ts';
+import { decodeQrHash } from './lib/qrVault.ts';
 
 function parseViewerId(pathname: string): string | null {
   const match = /^\/v\/([A-Za-z0-9_-]{8,32})\/?$/.exec(pathname);
@@ -28,30 +29,38 @@ function isWebsiteQrPath(pathname: string): boolean {
 
 export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [urlHash, setUrlHash] = useState(() => window.location.hash);
   const [sessionUploads, setSessionUploads] = useState<UploadedMediaItem[]>([]);
   const [activeResultId, setActiveResultId] = useState<string | null>(null);
   const [customQrUrl, setCustomQrUrl] = useState<string>('');
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    const handlePopState = () => {
+    const handleRouteSync = () => {
       setPathname(window.location.pathname);
+      setUrlHash(window.location.hash);
     };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    window.addEventListener('popstate', handleRouteSync);
+    window.addEventListener('hashchange', handleRouteSync);
+    return () => {
+      window.removeEventListener('popstate', handleRouteSync);
+      window.removeEventListener('hashchange', handleRouteSync);
+    };
   }, []);
 
   const navigate = useCallback((nextPath: string) => {
-    if (window.location.pathname !== nextPath) {
+    if (window.location.pathname !== nextPath || window.location.hash) {
       window.history.pushState(null, '', nextPath);
     }
     setPathname(nextPath);
+    setUrlHash('');
   }, []);
 
   const viewerId = parseViewerId(pathname);
+  const decodedHashQr = useMemo(() => decodeQrHash(urlHash), [urlHash]);
   const activeTab: MainTab = isManagePath(pathname)
     ? 'manage'
-    : isWebsiteQrPath(pathname)
+    : isWebsiteQrPath(pathname) || Boolean(decodedHashQr)
       ? 'website-qr'
       : 'upload';
 
@@ -227,7 +236,13 @@ export default function App() {
           onItemUpdated={handleItemUpdatedExternally}
         />
       ) : activeTab === 'website-qr' ? (
-        <WebsiteQrView key={customQrUrl || 'default-website-qr'} initialUrl={customQrUrl} />
+        <WebsiteQrView
+          key={decodedHashQr ? `hash-${urlHash}` : customQrUrl || 'default-website-qr'}
+          initialUrl={decodedHashQr ? decodedHashQr.targetUrl : customQrUrl}
+          initialTitle={decodedHashQr?.title}
+          initialStyle={decodedHashQr?.styleConfig}
+          restoredFromHash={Boolean(decodedHashQr)}
+        />
       ) : activeResult ? (
         <ShareResultView
           item={activeResult}
