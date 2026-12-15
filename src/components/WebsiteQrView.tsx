@@ -1,16 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  ArrowUpLeft,
   Check,
   Copy,
   Download,
   FileCode2,
   Link2,
+  QrCode,
   RotateCcw,
   X,
 } from 'lucide-react';
-import { copyToClipboard } from '../lib/media.ts';
+import { copyToClipboard, getCreatorId } from '../lib/media.ts';
+import { PLATFORMS, detectPlatformFromUrl, getPlatformSpec } from '../lib/platforms.ts';
+import type { PlatformSpec } from '../lib/platforms.ts';
 import {
   BACKGROUND_SWATCHES,
   DEFAULT_QR_STYLE,
@@ -27,6 +31,7 @@ import type { QrEyeStyle, QrModuleStyle, QrStyleOptions } from '../lib/qrRendere
 
 interface WebsiteQrViewProps {
   initialUrl?: string;
+  savedQrId?: string;
 }
 
 const MODULE_STYLES: readonly { value: QrModuleStyle; label: string }[] = [
@@ -41,7 +46,99 @@ const EYE_STYLES: readonly { value: QrEyeStyle; label: string }[] = [
   { value: 'dots', label: 'دائري' },
 ];
 
-export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
+function PlatformSvgIcon({
+  platform,
+  gradPrefix = 'ui',
+}: {
+  platform: PlatformSpec;
+  gradPrefix?: string;
+}) {
+  const bg = platform.bgShape;
+  const gradId = `${gradPrefix}-platform-grad-${platform.id}`;
+  const fill = bg.gradientStops ? `url(#${gradId})` : bg.fill || '#000000';
+
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      {bg.gradientStops && (
+        <defs>
+          <linearGradient id={gradId} x1="0%" y1="100%" x2="100%" y2="0%">
+            {bg.gradientStops.map((stop) => (
+              <stop key={stop.offset} offset={stop.offset} stopColor={stop.color} />
+            ))}
+          </linearGradient>
+        </defs>
+      )}
+
+      {bg.kind === 'circle' ? (
+        <circle cx={bg.cx ?? 12} cy={bg.cy ?? 12} r={bg.r ?? 11} fill={fill} />
+      ) : (
+        <rect
+          x={bg.x ?? 1}
+          y={bg.y ?? 1}
+          width={bg.width ?? 22}
+          height={bg.height ?? 22}
+          rx={bg.rx ?? 5}
+          fill={fill}
+          stroke={bg.uiBorder}
+          strokeWidth={bg.uiBorder ? 1 : undefined}
+        />
+      )}
+
+      {platform.layers.map((layer, index) => {
+        if (layer.kind === 'path' && layer.d) {
+          return (
+            <path
+              key={index}
+              d={layer.d}
+              fill={layer.fill ?? 'none'}
+              stroke={layer.stroke}
+              strokeWidth={layer.strokeWidth}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
+        }
+        if (layer.kind === 'rect') {
+          return (
+            <rect
+              key={index}
+              x={layer.x ?? 0}
+              y={layer.y ?? 0}
+              width={layer.width ?? 0}
+              height={layer.height ?? 0}
+              rx={layer.rx ?? 0}
+              fill={layer.fill ?? 'none'}
+              stroke={layer.stroke}
+              strokeWidth={layer.strokeWidth}
+            />
+          );
+        }
+        if (layer.kind === 'circle') {
+          return (
+            <circle
+              key={index}
+              cx={layer.cx ?? 12}
+              cy={layer.cy ?? 12}
+              r={layer.r ?? 1}
+              fill={layer.fill ?? 'none'}
+              stroke={layer.stroke}
+              strokeWidth={layer.strokeWidth}
+            />
+          );
+        }
+        return null;
+      })}
+    </svg>
+  );
+}
+
+export function WebsiteQrView({ initialUrl = '', savedQrId }: WebsiteQrViewProps) {
   const [urlInput, setUrlInput] = useState(initialUrl || 'https://example.com');
   const [style, setStyle] = useState<QrStyleOptions>(DEFAULT_QR_STYLE);
   const [downloadingPng, setDownloadingPng] = useState(false);
@@ -49,7 +146,86 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
+  const [saving, setSaving] = useState(false);
+  const [savedResult, setSavedResult] = useState<{ id: string; qrUrl: string } | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [copiedSavedLink, setCopiedSavedLink] = useState(false);
+  const [loadingSaved, setLoadingSaved] = useState(Boolean(savedQrId));
+  const [savedLoadError, setSavedLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!savedQrId) return;
+    let mounted = true;
+    async function loadSaved() {
+      try {
+        const res = await fetch(`/api/qr/${savedQrId}`, { cache: 'no-store' });
+        const data = (await res.json().catch(() => null)) as {
+          targetUrl?: string;
+          styleConfig?: QrStyleOptions;
+          error?: string;
+        } | null;
+        if (!mounted) return;
+        if (!res.ok || !data?.targetUrl) {
+          setSavedLoadError(data?.error || 'تعذّر تحميل رمز QR المحفوظ.');
+          setLoadingSaved(false);
+          return;
+        }
+        setUrlInput(data.targetUrl);
+        if (data.styleConfig && typeof data.styleConfig === 'object') {
+          setStyle((prev) => ({ ...prev, ...data.styleConfig }));
+        }
+      } catch {
+        if (mounted) setSavedLoadError('تعذّر الاتصال بالخادم.');
+      } finally {
+        if (mounted) setLoadingSaved(false);
+      }
+    }
+    void loadSaved();
+    return () => {
+      mounted = false;
+    };
+  }, [savedQrId]);
+
+  const handleSaveQr = async () => {
+    if (!urlCheck.url || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const res = await fetch('/api/qr', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Creator-Id': getCreatorId(),
+        },
+        body: JSON.stringify({
+          url: urlCheck.url,
+          title: urlInput,
+          styleConfig: style,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        id?: string;
+        qrUrl?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.id || !data?.qrUrl) {
+        setSaveError(data?.error || 'تعذّر حفظ رمز QR.');
+        setSaving(false);
+        return;
+      }
+      setSavedResult({ id: data.id, qrUrl: data.qrUrl });
+    } catch {
+      setSaveError('حدث خطأ في الاتصال أثناء الحفظ.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const urlCheck = useMemo(() => normalizeAndValidateWebsiteUrl(urlInput), [urlInput]);
+  const detectedPlatform = useMemo(
+    () => detectPlatformFromUrl(urlCheck.url),
+    [urlCheck.url]
+  );
   const contrast = useMemo(
     () => analyzeQrContrast(style.fgColor, style.bgColor),
     [style.fgColor, style.bgColor]
@@ -68,6 +244,20 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
     if (!svgMarkup) return null;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
   }, [svgMarkup]);
+
+  const handleSelectDestination = (platform: PlatformSpec) => {
+    setExportError(null);
+    const trimmed = urlInput.trim();
+    const isPresetOrDefault =
+      !trimmed ||
+      trimmed === 'https://example.com' ||
+      PLATFORMS.some((p) => p.defaultUrl === trimmed);
+
+    if (isPresetOrDefault || detectedPlatform !== platform.id) {
+      setUrlInput(platform.defaultUrl);
+    }
+    setStyle((prev) => ({ ...prev, badge: platform.id }));
+  };
 
   const handleDownloadPng = async () => {
     if (!urlCheck.url || downloadingPng) return;
@@ -131,7 +321,7 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
           مولّد رموز QR للروابط والمواقع
         </h1>
         <p className="mt-2.5 text-sm sm:text-[15px] leading-relaxed text-[#9fb0a7] max-w-[58ch]">
-          أدخل أي رابط موقع وخصّص الألوان وشكل الوحدات والزوايا مع شارة وسطية عامة آمنة للمسح بمستوى تصحيح أخطاء عالٍ (H)، ثم حمّله بصيغة PNG أو SVG.
+          أدخل رابط موقع أو اختر منصة وخصّص الألوان والوحدات والشارة الوسطية بمستوى تصحيح أخطاء (H)، ثم حمّله بصيغة PNG أو SVG.
         </p>
       </div>
 
@@ -142,11 +332,11 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
           aria-label="إعدادات وتخصيص رمز QR"
           className="space-y-6 rounded-2xl border border-[#1f2b25] bg-[#111714] p-5 sm:p-6 lg:col-span-7"
         >
-          {/* 1. Website URL Input */}
+          {/* 1. Website URL Input + Platform Destination Selector */}
           <div>
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="website-url-input" className="text-xs sm:text-sm font-medium text-[#f3f7f5]">
-                رابط الموقع أو الصفحة
+                رابط الموقع أو الوجهة
               </label>
               {urlCheck.url && (
                 <button
@@ -198,6 +388,30 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
               )}
             </div>
 
+            {/* Platform Destination Selectors */}
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[#76887e] ms-1">وجهات سريعة:</span>
+              {PLATFORMS.map((platform) => {
+                const active = detectedPlatform === platform.id;
+                return (
+                  <button
+                    key={platform.id}
+                    type="button"
+                    onClick={() => handleSelectDestination(platform)}
+                    dir="ltr"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'border-[#10b981] bg-[#10b981]/15 text-[#34d399]'
+                        : 'border-[#25332c] bg-[#0b0f0d] text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5]'
+                    }`}
+                  >
+                    <PlatformSvgIcon platform={platform} gradPrefix="dest" />
+                    <span>{platform.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             {urlCheck.error && (
               <p role="alert" className="mt-2 text-xs text-red-300">
                 {urlCheck.error}
@@ -205,11 +419,11 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
             )}
           </div>
 
-          {/* 2. Generic Non-Branded Badge Selector */}
+          {/* 2. Center Badge Selector (Generic + Clean Geometric Platform Badges) */}
           <div className="border-t border-[#1f2b25] pt-5">
             <div className="flex items-center justify-between gap-2">
               <span id="badge-selector-label" className="text-xs sm:text-sm font-medium text-[#f3f7f5]">
-                الشارة الوسطية (عامة بدون شعارات تجارية)
+                الشارة الوسطية داخل الرمز
               </span>
               <span className="text-[11px] text-[#76887e]">تصحيح أخطاء H</span>
             </div>
@@ -217,10 +431,11 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
             <div
               role="radiogroup"
               aria-labelledby="badge-selector-label"
-              className="mt-2.5 grid grid-cols-3 gap-1.5 sm:grid-cols-6"
+              className="mt-2.5 grid grid-cols-2 gap-1.5 sm:grid-cols-5"
             >
               {GENERIC_BADGES.map((badge) => {
                 const active = style.badge === badge.id;
+                const platform = getPlatformSpec(badge.id);
                 return (
                   <button
                     key={badge.id}
@@ -228,13 +443,15 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
                     role="radio"
                     aria-checked={active}
                     onClick={() => setStyle((prev) => ({ ...prev, badge: badge.id }))}
-                    className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    dir={platform ? 'ltr' : undefined}
+                    className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                       active
                         ? 'border-[#10b981] bg-[#10b981] text-[#04150e]'
                         : 'border-[#25332c] bg-[#0b0f0d] text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5]'
                     }`}
                   >
-                    {badge.label}
+                    {platform && <PlatformSvgIcon platform={platform} gradPrefix="badge" />}
+                    <span>{badge.label}</span>
                   </button>
                 );
               })}
@@ -492,48 +709,123 @@ export function WebsiteQrView({ initialUrl = '' }: WebsiteQrViewProps) {
             </p>
           )}
 
-          <div className="mt-6 space-y-2.5">
-            <button
-              type="button"
-              disabled={!urlCheck.url || downloadingPng}
-              onClick={() => void handleDownloadPng()}
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>{downloadingPng ? 'جارٍ تصدير PNG…' : 'تحميل PNG'}</span>
-            </button>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={!svgMarkup}
-                onClick={handleDownloadSvg}
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
-              >
-                <FileCode2 className="h-4 w-4" aria-hidden="true" />
-                <span>تحميل SVG</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={!svgMarkup}
-                onClick={() => void handleCopySvg()}
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5] transition-colors disabled:opacity-50 whitespace-nowrap"
-              >
-                {copiedSvg ? (
-                  <>
-                    <Check className="h-4 w-4 text-[#34d399]" aria-hidden="true" />
-                    <span className="text-[#34d399]">تم النسخ</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-4 w-4" aria-hidden="true" />
-                    <span>نسخ SVG</span>
-                  </>
-                )}
-              </button>
+          {savedLoadError && (
+            <div role="alert" className="mb-4 rounded-xl border border-red-500/35 bg-[#241315] p-3 text-xs text-red-200">
+              {savedLoadError}
             </div>
-          </div>
+          )}
+
+          {savedResult ? (
+            <div className="mt-6 rounded-xl border border-[#10b981]/40 bg-[#10b981]/10 p-4 text-center">
+              <p className="font-display text-sm font-semibold text-[#34d399]">
+                تم حفظ رمز QR في السحابة بنجاح!
+              </p>
+              <p className="mt-1 text-xs text-[#9fb0a7]">
+                هذا الرابط دائم ويمكن فتحه من أي جهاز أو علامة تبويب:
+              </p>
+              <div className="mt-3 flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  dir="ltr"
+                  value={savedResult.qrUrl}
+                  className="w-full rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-1.5 font-mono text-xs text-[#f3f7f5]"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(savedResult.qrUrl);
+                    if (ok) {
+                      setCopiedSavedLink(true);
+                      window.setTimeout(() => setCopiedSavedLink(false), 2000);
+                    }
+                  }}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#10b981] px-3 py-1.5 text-xs font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copiedSavedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedSavedLink ? 'تم' : 'نسخ'}</span>
+                </button>
+              </div>
+              <div className="mt-3 flex justify-center gap-2">
+                <a
+                  href={savedResult.qrUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs text-[#34d399] hover:underline"
+                >
+                  <span>فتح الرابط</span>
+                  <ArrowUpLeft className="h-3.5 w-3.5" />
+                </a>
+                <span className="text-[#76887e]" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => setSavedResult(null)}
+                  className="text-xs text-[#9fb0a7] hover:text-[#f3f7f5]"
+                >
+                  تعديل / إنشاء جديد
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-6 space-y-2.5">
+              <button
+                type="button"
+                disabled={!urlCheck.url || saving}
+                onClick={() => void handleSaveQr()}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-[#10b981] bg-[#10b981]/15 px-4 py-2.5 text-sm font-semibold text-[#34d399] hover:bg-[#10b981]/25 transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                <QrCode className="h-4 w-4" aria-hidden="true" />
+                <span>{saving ? 'جارٍ الحفظ في السحابة…' : 'حفظ رمز QR في السحابة'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!urlCheck.url || downloadingPng}
+                onClick={() => void handleDownloadPng()}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#10b981] px-4 py-2.5 text-sm font-semibold text-[#04150e] hover:bg-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>{downloadingPng ? 'جارٍ تصدير PNG…' : 'تحميل PNG'}</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!svgMarkup}
+                  onClick={handleDownloadSvg}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#f3f7f5] hover:border-[#10b981] hover:text-[#34d399] transition-colors disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileCode2 className="h-4 w-4" aria-hidden="true" />
+                  <span>تحميل SVG</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!svgMarkup}
+                  onClick={() => void handleCopySvg()}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2d3f36] bg-[#0b0f0d] px-3 py-2 text-xs sm:text-sm font-medium text-[#9fb0a7] hover:border-[#3d5549] hover:text-[#f3f7f5] transition-colors disabled:opacity-50 whitespace-nowrap"
+                >
+                  {copiedSvg ? (
+                    <>
+                      <Check className="h-4 w-4 text-[#34d399]" aria-hidden="true" />
+                      <span className="text-[#34d399]">تم النسخ</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" aria-hidden="true" />
+                      <span>نسخ SVG</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {saveError && (
+            <p role="alert" className="mt-3 text-center text-xs text-red-300">
+              {saveError}
+            </p>
+          )}
         </section>
       </div>
     </main>

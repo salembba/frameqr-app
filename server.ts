@@ -8,12 +8,27 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
+import pkg from 'pg';
+const { Pool } = pkg;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const DATABASE_URL = process.env.DATABASE_URL?.trim();
+
+let dbPool: pkg.Pool | null = null;
+if (DATABASE_URL) {
+  dbPool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
+  });
+}
+
 const DEFAULT_MAX_FILE_SIZE_BYTES = 2.5 * 1024 * 1024 * 1024; // 2.5 GB (> 1 GB supported)
 const ENV_MAX_BYTES = Number(process.env.MAX_UPLOAD_BYTES);
 const MAX_FILE_SIZE_BYTES =
@@ -29,7 +44,6 @@ const VIEW_GRANT_TTL_MS = 30 * 60 * 1000; // 30 minutes per counted visit / crea
 
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
 const DATA_FILE = path.resolve(__dirname, 'data.json');
-const LEGACY_METADATA_FILE = path.resolve(__dirname, 'data', 'metadata.json');
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,32}$/;
 const STORED_NAME_PATTERN = /^[A-Za-z0-9_-]{8,32}\.[a-z0-9]{2,5}$/;
@@ -47,7 +61,6 @@ interface AllowedMediaSpec {
   canonicalExt: string;
 }
 
-// Strict allowlist of raster images & web-safe videos (SVG intentionally excluded)
 const ALLOWED_MEDIA: Record<string, AllowedMediaSpec> = {
   'image/jpeg': { kind: 'image', extensions: ['.jpg', '.jpeg'], canonicalExt: '.jpg' },
   'image/png': { kind: 'image', extensions: ['.png'], canonicalExt: '.png' },
@@ -82,7 +95,7 @@ interface MediaRecord {
   expiresAt: string | null;
   expiresIn: ExpirationKey;
   currentViews: number;
-  maxViews: number | null; // null = unlimited (∞)
+  maxViews: number | null;
   status: StoredStatus;
   deletedAt: string | null;
   createdByCreator: boolean;
@@ -90,8 +103,18 @@ interface MediaRecord {
   deleteTokenHash: string;
 }
 
+interface SavedQrRecord {
+  id: string;
+  title: string;
+  targetUrl: string;
+  qrStyleConfig: string; // JSON string of QrStyleOptions
+  createdAt: string;
+  creatorIdHash: string | null;
+}
+
 interface DataStoreSnapshot {
   media: MediaRecord[];
+  savedQrs?: SavedQrRecord[];
 }
 
 interface ViewGrant {
@@ -134,9 +157,53 @@ class HttpError extends Error {
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 const records = new Map<string, MediaRecord>();
+const savedQrsMap = new Map<string, SavedQrRecord>();
 const viewGrants = new Map<string, ViewGrant>();
 const chunkUploads = new Map<string, ChunkUploadSession>();
 let writeChain: Promise<void> = Promise.resolve();
+
+// --- Database initialization ---
+
+async function initDatabase(): Promise<void> {
+  if (!dbPool) return;
+  try {
+    await dbPool.query(`
+      CREATE TABLE IF NOT EXISTS frameqr_media (
+        id VARCHAR(32) PRIMARY KEY,
+        stored_name VARCHAR(64) NOT NULL,
+        original_name VARCHAR(255) NOT NULL,
+        mime_type VARCHAR(64) NOT NULL,
+        extension VARCHAR(10) NOT NULL,
+        kind VARCHAR(10) NOT NULL,
+        size BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        expires_at TIMESTAMPTZ,
+        expires_in VARCHAR(10) NOT NULL,
+        current_views INTEGER NOT NULL DEFAULT 0,
+        max_views INTEGER,
+        status VARCHAR(20) NOT NULL DEFAULT 'active',
+        deleted_at TIMESTAMPTZ,
+        created_by_creator BOOLEAN NOT NULL DEFAULT FALSE,
+        creator_id_hash VARCHAR(64),
+        delete_token_hash VARCHAR(64) NOT NULL
+      );
+    `);
+
+    await dbPool.query(`
+      CREATE TABLE IF NOT EXISTS frameqr_saved_qrs (
+        id VARCHAR(32) PRIMARY KEY,
+        title VARCHAR(255) NOT NULL,
+        target_url TEXT NOT NULL,
+        qr_style_config TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        creator_id_hash VARCHAR(64)
+      );
+    `);
+    console.log('PostgreSQL tables initialized successfully.');
+  } catch (err) {
+    console.error('Failed to initialize PostgreSQL tables:', (err as Error).message);
+  }
+}
 
 // --- Hashing & ownership helpers ---
 
@@ -223,6 +290,16 @@ function generateMediaId(): string {
   return crypto.randomBytes(12).toString('base64url');
 }
 
+function generateQrId(): string {
+  for (let i = 0; i < 5; i++) {
+    const id = crypto.randomBytes(8).toString('base64url');
+    if (!savedQrsMap.has(id)) {
+      return id;
+    }
+  }
+  return crypto.randomBytes(10).toString('base64url');
+}
+
 function generateDeleteToken(): string {
   return crypto.randomBytes(24).toString('base64url');
 }
@@ -301,7 +378,7 @@ function parseMaxViewsInput(raw: unknown): number | null {
   throw new HttpError(400, 'قيمة الحد الأقصى للمشاهدات غير صالحة.');
 }
 
-// --- Persistent JSON storage (data.json) ---
+// --- Normalizers & Persistence ---
 
 function normalizeLoadedRecord(item: unknown): MediaRecord | null {
   if (!item || typeof item !== 'object') return null;
@@ -387,9 +464,41 @@ function normalizeLoadedRecord(item: unknown): MediaRecord | null {
   };
 }
 
-function persistDataStore(): Promise<void> {
+function normalizeSavedQr(item: unknown): SavedQrRecord | null {
+  if (!item || typeof item !== 'object') return null;
+  const rec = item as Record<string, unknown>;
+  if (
+    typeof rec.id !== 'string' ||
+    typeof rec.targetUrl !== 'string' ||
+    typeof rec.qrStyleConfig !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    id: rec.id,
+    title: typeof rec.title === 'string' && rec.title.trim() ? rec.title.slice(0, 200) : 'رابط QR',
+    targetUrl: rec.targetUrl,
+    qrStyleConfig: rec.qrStyleConfig,
+    createdAt:
+      typeof rec.createdAt === 'string' && !Number.isNaN(Date.parse(rec.createdAt))
+        ? rec.createdAt
+        : new Date().toISOString(),
+    creatorIdHash:
+      typeof rec.creatorIdHash === 'string' && /^[a-f0-9]{64}$/.test(rec.creatorIdHash)
+        ? rec.creatorIdHash
+        : null,
+  };
+}
+
+async function persistDataStore(): Promise<void> {
+  if (dbPool) {
+    // Persistent Postgres storage is primary; no need to block local file writes if DB is online
+    return;
+  }
+
   const payload: DataStoreSnapshot = {
     media: Array.from(records.values()),
+    savedQrs: Array.from(savedQrsMap.values()),
   };
   const snapshot = JSON.stringify(payload, null, 2);
   const tempFile = `${DATA_FILE}.${process.pid}.tmp`;
@@ -405,30 +514,72 @@ function persistDataStore(): Promise<void> {
 }
 
 async function loadDataStore(): Promise<void> {
+  if (dbPool) {
+    await initDatabase();
+    try {
+      const mediaRes = await dbPool.query('SELECT * FROM frameqr_media ORDER BY created_at DESC');
+      for (const row of mediaRes.rows) {
+        const norm: MediaRecord = {
+          id: row.id,
+          storedName: row.stored_name,
+          originalName: row.original_name,
+          mimeType: row.mime_type,
+          extension: row.extension,
+          kind: row.kind as MediaKind,
+          size: Number(row.size),
+          createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+          expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+          expiresIn: row.expires_in as ExpirationKey,
+          currentViews: Number(row.current_views),
+          maxViews: row.max_views !== null ? Number(row.max_views) : null,
+          status: row.status as StoredStatus,
+          deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+          createdByCreator: Boolean(row.created_by_creator),
+          creatorIdHash: row.creator_id_hash,
+          deleteTokenHash: row.delete_token_hash,
+        };
+        records.set(norm.id, norm);
+      }
+
+      const qrRes = await dbPool.query('SELECT * FROM frameqr_saved_qrs ORDER BY created_at DESC');
+      for (const row of qrRes.rows) {
+        const norm: SavedQrRecord = {
+          id: row.id,
+          title: row.title,
+          targetUrl: row.target_url,
+          qrStyleConfig: row.qr_style_config,
+          createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+          creatorIdHash: row.creator_id_hash,
+        };
+        savedQrsMap.set(norm.id, norm);
+      }
+      console.log(`Loaded ${records.size} media items and ${savedQrsMap.size} saved QRs from PostgreSQL.`);
+      return;
+    } catch (err) {
+      console.error('PostgreSQL load failed, falling back to local storage file:', (err as Error).message);
+    }
+  }
+
+  // Fallback to local file
   let loadedFromMain = false;
-  let shouldRewrite = false;
   try {
     const raw = await fsp.readFile(DATA_FILE, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const obj = parsed as { adminPinHash?: unknown; media?: unknown };
-      if ('adminPinHash' in obj) {
-        shouldRewrite = true;
-      }
+      const obj = parsed as { media?: unknown; savedQrs?: unknown };
       if (Array.isArray(obj.media)) {
         for (const item of obj.media) {
           const normalized = normalizeLoadedRecord(item);
           if (normalized) records.set(normalized.id, normalized);
         }
       }
-      loadedFromMain = true;
-    } else if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        const normalized = normalizeLoadedRecord(item);
-        if (normalized) records.set(normalized.id, normalized);
+      if (Array.isArray(obj.savedQrs)) {
+        for (const item of obj.savedQrs) {
+          const normalized = normalizeSavedQr(item);
+          if (normalized) savedQrsMap.set(normalized.id, normalized);
+        }
       }
       loadedFromMain = true;
-      shouldRewrite = true;
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -437,24 +588,87 @@ async function loadDataStore(): Promise<void> {
     }
   }
 
-  if (shouldRewrite) {
+  if (!loadedFromMain) {
     await persistDataStore();
   }
+}
 
-  if (!loadedFromMain) {
-    try {
-      const legacyRaw = await fsp.readFile(LEGACY_METADATA_FILE, 'utf8');
-      const legacyParsed = JSON.parse(legacyRaw) as unknown;
-      if (Array.isArray(legacyParsed)) {
-        for (const item of legacyParsed) {
-          const normalized = normalizeLoadedRecord(item);
-          if (normalized) records.set(normalized.id, normalized);
-        }
-      }
-    } catch {
-      // No legacy metadata
-    }
+async function saveMediaRecordDb(rec: MediaRecord): Promise<void> {
+  records.set(rec.id, rec);
+  if (!dbPool) {
     await persistDataStore();
+    return;
+  }
+  try {
+    await dbPool.query(
+      `INSERT INTO frameqr_media (
+        id, stored_name, original_name, mime_type, extension, kind, size,
+        created_at, expires_at, expires_in, current_views, max_views,
+        status, deleted_at, created_by_creator, creator_id_hash, delete_token_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+      ON CONFLICT (id) DO UPDATE SET
+        current_views = EXCLUDED.current_views,
+        status = EXCLUDED.status,
+        deleted_at = EXCLUDED.deleted_at,
+        max_views = EXCLUDED.max_views,
+        expires_at = EXCLUDED.expires_at;`,
+      [
+        rec.id,
+        rec.storedName,
+        rec.originalName,
+        rec.mimeType,
+        rec.extension,
+        rec.kind,
+        rec.size,
+        rec.createdAt,
+        rec.expiresAt,
+        rec.expiresIn,
+        rec.currentViews,
+        rec.maxViews,
+        rec.status,
+        rec.deletedAt,
+        rec.createdByCreator,
+        rec.creatorIdHash,
+        rec.deleteTokenHash,
+      ]
+    );
+  } catch (err) {
+    console.error('DB saveMediaRecord error:', (err as Error).message);
+  }
+}
+
+async function saveSavedQrDb(qr: SavedQrRecord): Promise<void> {
+  savedQrsMap.set(qr.id, qr);
+  if (!dbPool) {
+    await persistDataStore();
+    return;
+  }
+  try {
+    await dbPool.query(
+      `INSERT INTO frameqr_saved_qrs (
+        id, title, target_url, qr_style_config, created_at, creator_id_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT (id) DO UPDATE SET
+        title = EXCLUDED.title,
+        target_url = EXCLUDED.target_url,
+        qr_style_config = EXCLUDED.qr_style_config;`,
+      [qr.id, qr.title, qr.targetUrl, qr.qrStyleConfig, qr.createdAt, qr.creatorIdHash]
+    );
+  } catch (err) {
+    console.error('DB saveSavedQr error:', (err as Error).message);
+  }
+}
+
+async function deleteSavedQrDb(id: string): Promise<void> {
+  savedQrsMap.delete(id);
+  if (!dbPool) {
+    await persistDataStore();
+    return;
+  }
+  try {
+    await dbPool.query('DELETE FROM frameqr_saved_qrs WHERE id = $1', [id]);
+  } catch (err) {
+    console.error('DB deleteSavedQr error:', (err as Error).message);
   }
 }
 
@@ -488,8 +702,7 @@ async function permanentlyDeleteMedia(id: string): Promise<boolean> {
 
   existing.status = 'deleted';
   existing.deletedAt = new Date().toISOString();
-  records.set(id, existing);
-  await persistDataStore();
+  await saveMediaRecordDb(existing);
   return true;
 }
 
@@ -502,7 +715,6 @@ async function pruneStaleChunkUploads(): Promise<void> {
     }
   }
 
-  // Clean up orphaned .tmp-upload-* files left behind by prior restarts
   try {
     const entries = await fsp.readdir(UPLOADS_DIR);
     const activeTemps = new Set(Array.from(chunkUploads.values()).map((s) => s.tempFileName));
@@ -538,13 +750,9 @@ async function cleanupExpiredMedia(): Promise<number> {
       }
       record.status = 'deleted';
       record.deletedAt = new Date(now).toISOString();
-      records.set(id, record);
+      await saveMediaRecordDb(record);
       removedCount += 1;
     }
-  }
-
-  if (removedCount > 0) {
-    await persistDataStore();
   }
   return removedCount;
 }
@@ -574,12 +782,10 @@ async function detectMediaSignature(filePath: string): Promise<DetectedSignature
     const { bytesRead } = await handle.read(buf, 0, 32, 0);
     if (bytesRead < 8) return null;
 
-    // JPEG: FF D8 FF
     if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
       return { kind: 'image', mimeType: 'image/jpeg' };
     }
 
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
     if (
       buf[0] === 0x89 &&
       buf[1] === 0x50 &&
@@ -593,13 +799,11 @@ async function detectMediaSignature(filePath: string): Promise<DetectedSignature
       return { kind: 'image', mimeType: 'image/png' };
     }
 
-    // GIF: GIF87a or GIF89a
     const header6 = buf.subarray(0, 6).toString('ascii');
     if (header6 === 'GIF87a' || header6 === 'GIF89a') {
       return { kind: 'image', mimeType: 'image/gif' };
     }
 
-    // WebP: RIFF....WEBP
     if (
       bytesRead >= 12 &&
       buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
@@ -608,12 +812,10 @@ async function detectMediaSignature(filePath: string): Promise<DetectedSignature
       return { kind: 'image', mimeType: 'image/webp' };
     }
 
-    // WebM / Matroska EBML header: 1A 45 DF A3
     if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
       return { kind: 'video', mimeType: 'video/webm' };
     }
 
-    // ISO Base Media File Format (MP4, MOV, AVIF): bytes 4..8 === 'ftyp'
     if (bytesRead >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
       const majorBrand = buf.subarray(8, 12).toString('ascii');
       const compatRegion = buf.subarray(16, bytesRead).toString('ascii');
@@ -739,7 +941,6 @@ function buildMediaPayload(
   };
 }
 
-// Lightweight sliding-window in-memory rate limiter
 function createRateLimiter(maxRequests: number, windowMs: number, message: string) {
   const buckets = new Map<string, number[]>();
 
@@ -757,7 +958,8 @@ function createRateLimiter(maxRequests: number, windowMs: number, message: strin
   pruneTimer.unref();
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = req.ip || 'unknown';
+    const cfConnectingIp = req.get('cf-connecting-ip')?.trim();
+    const key = cfConnectingIp || req.ip || 'unknown';
     const now = Date.now();
     const cutoff = now - windowMs;
     const recent = (buckets.get(key) || []).filter((t) => t > cutoff);
@@ -867,7 +1069,6 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Baseline security headers (avoid X-Frame-Options so preview iframes work cleanly)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -875,7 +1076,7 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.use(express.json({ limit: '16kb' }));
+  app.use(express.json({ limit: '64kb' }));
 
   const uploadLimiter = createRateLimiter(
     40,
@@ -899,10 +1100,11 @@ async function startServer(): Promise<void> {
       ok: true,
       maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
       chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
+      dbConnected: Boolean(dbPool),
     });
   });
 
-  // Validate website URL and optionally generate QR on the server
+  // Website QR generation & server-side styling
   app.post('/api/qr/website', manageLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -957,8 +1159,181 @@ async function startServer(): Promise<void> {
   });
 
   // =========================================================================
-  // Direct Creator QR Links Management Routes (No password wall — scoped to
-  // the browser's persistent creator ID hashed in data.json)
+  // Persistent Saved QR Code Endpoints (PostgreSQL / data.json backed)
+  // =========================================================================
+
+  app.post('/api/qr', manageLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+      const styleConfig = body.styleConfig;
+
+      if (!rawUrl) {
+        res.status(400).json({ error: 'رابط الموقع مطلوب لحفظ رمز QR.' });
+        return;
+      }
+
+      const lower = rawUrl.toLowerCase();
+      if (
+        lower.startsWith('javascript:') ||
+        lower.startsWith('data:') ||
+        lower.startsWith('vbscript:') ||
+        lower.startsWith('file:')
+      ) {
+        res.status(400).json({ error: 'رابط غير مسموح به.' });
+        return;
+      }
+
+      const candidate = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate);
+      } catch {
+        res.status(400).json({ error: 'صيغة الرابط غير صالحة.' });
+        return;
+      }
+
+      const qrId = generateQrId();
+      const title = rawTitle || parsed.hostname || 'رمز QR';
+      const configStr =
+        styleConfig && typeof styleConfig === 'object'
+          ? JSON.stringify(styleConfig)
+          : JSON.stringify({});
+
+      const creatorId = extractCreatorId(req);
+      const savedRecord: SavedQrRecord = {
+        id: qrId,
+        title,
+        targetUrl: parsed.href,
+        qrStyleConfig: configStr,
+        createdAt: new Date().toISOString(),
+        creatorIdHash: creatorId ? hashToken(creatorId) : null,
+      };
+
+      await saveSavedQrDb(savedRecord);
+
+      const origin = resolvePublicOrigin(req);
+      const qrPath = `/qr/${qrId}`;
+
+      res.status(201).json({
+        id: qrId,
+        title,
+        targetUrl: parsed.href,
+        qrPath,
+        qrUrl: `${origin}${qrPath}`,
+        createdAt: savedRecord.createdAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/qr/:id', manageLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const id = req.params.id;
+      if (!ID_PATTERN.test(id)) {
+        res.status(404).json({ error: 'رمز QR غير موجود.' });
+        return;
+      }
+
+      let record = savedQrsMap.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_saved_qrs WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            title: row.title,
+            targetUrl: row.target_url,
+            qrStyleConfig: row.qr_style_config,
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            creatorIdHash: row.creator_id_hash,
+          };
+          savedQrsMap.set(id, record);
+        }
+      }
+
+      if (!record) {
+        res.status(404).json({ error: 'رمز QR المطلوب غير موجود أو تم حذفه.' });
+        return;
+      }
+
+      let parsedStyle = {};
+      try {
+        parsedStyle = JSON.parse(record.qrStyleConfig);
+      } catch {
+        // fallback
+      }
+
+      const origin = resolvePublicOrigin(req);
+      res.json({
+        id: record.id,
+        title: record.title,
+        targetUrl: record.targetUrl,
+        styleConfig: parsedStyle,
+        createdAt: record.createdAt,
+        qrUrl: `${origin}/qr/${record.id}`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/qr-list', manageLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const creatorId = extractCreatorId(req);
+      const items = Array.from(savedQrsMap.values())
+        .filter((q) => !creatorId || !q.creatorIdHash || verifyTokenHash(creatorId, q.creatorIdHash))
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .map((q) => {
+          let styleConfig = {};
+          try {
+            styleConfig = JSON.parse(q.qrStyleConfig);
+          } catch {
+            // fallback
+          }
+          return {
+            id: q.id,
+            title: q.title,
+            targetUrl: q.targetUrl,
+            styleConfig,
+            createdAt: q.createdAt,
+            qrUrl: `${resolvePublicOrigin(req)}/qr/${q.id}`,
+          };
+        });
+
+      res.json({ items });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/qr/:id', deleteLimiter, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const id = req.params.id;
+      if (!ID_PATTERN.test(id)) {
+        res.status(404).json({ error: 'رمز QR غير موجود.' });
+        return;
+      }
+      const existing = savedQrsMap.get(id);
+      if (!existing) {
+        res.status(404).json({ error: 'رمز QR غير موجود.' });
+        return;
+      }
+      await deleteSavedQrDb(id);
+      res.json({ deleted: true, id });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // Direct Creator QR Links Management Routes
   // =========================================================================
 
   app.get('/api/links', manageLimiter, async (req, res, next) => {
@@ -1015,7 +1390,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Fetch QR code preview for a creator's link (does not increment views)
   app.get('/api/links/:id/qr', manageLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1039,7 +1413,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Pause/resume link, edit maxViews, or switch expiration to forever
   app.patch('/api/links/:id', manageLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1070,7 +1443,6 @@ async function startServer(): Promise<void> {
         }
         record.status = body.status;
         if (body.status === 'paused') {
-          // Immediately terminate active visitor playback grants
           for (const [token, grant] of viewGrants.entries()) {
             if (grant.mediaId === id && !grant.isCreatorPreview) {
               viewGrants.delete(token);
@@ -1098,8 +1470,7 @@ async function startServer(): Promise<void> {
         record.expiresAt = durationMs ? new Date(Date.now() + durationMs).toISOString() : null;
       }
 
-      records.set(id, record);
-      await persistDataStore();
+      await saveMediaRecordDb(record);
 
       const origin = resolvePublicOrigin(req);
       const previewGrant = issueViewGrant(record.id, true);
@@ -1109,7 +1480,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Permanently delete a link created by this browser
   app.delete('/api/links/:id', deleteLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1131,7 +1501,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Clear deleted-history records belonging to this creator from data.json
   app.post('/api/links/purge-deleted', manageLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1141,10 +1510,13 @@ async function startServer(): Promise<void> {
         for (const [id, rec] of records.entries()) {
           if (rec.status === 'deleted' && isOwnedByCreator(rec, creatorId)) {
             records.delete(id);
+            if (dbPool) {
+              await dbPool.query('DELETE FROM frameqr_media WHERE id = $1', [id]);
+            }
             purged += 1;
           }
         }
-        if (purged > 0) {
+        if (!dbPool && purged > 0) {
           await persistDataStore();
         }
       }
@@ -1155,7 +1527,7 @@ async function startServer(): Promise<void> {
   });
 
   // =========================================================================
-  // Streaming Chunked Large-File Upload Routes (> 1 GB Safe on Free Hosting)
+  // Streaming Chunked Large-File Upload Routes
   // =========================================================================
 
   app.post('/api/uploads/init', uploadLimiter, async (req, res, next) => {
@@ -1206,7 +1578,6 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Check available disk space before accepting gigabyte-scale uploads
       try {
         const stats = await fsp.statfs(UPLOADS_DIR);
         const freeBytes = Number(stats.bavail) * Number(stats.bsize);
@@ -1276,7 +1647,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Stream raw binary chunk straight to disk at exact byte offset (constant minimal RAM)
   app.put('/api/uploads/:uploadId/chunk', async (req, res, next) => {
     const uploadId = req.params.uploadId;
     if (!TOKEN_PATTERN.test(uploadId)) {
@@ -1301,7 +1671,6 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // Allow exact sequential append OR idempotent retry of an interrupted offset <= receivedBytes
     if (offset > session.receivedBytes) {
       res.status(409).json({
         error: 'ترتيب أجزاء الرفع غير متسلسل.',
@@ -1351,7 +1720,6 @@ async function startServer(): Promise<void> {
       }
       session.lastActivityMs = Date.now();
 
-      // Verify media magic bytes as soon as the initial header arrives (reject fake multi-GB files early!)
       if (!session.verifiedHeader && session.receivedBytes >= 32) {
         const detected = await detectMediaSignature(session.tempPath);
         if (!detected || detected.kind !== session.claimedKind) {
@@ -1473,8 +1841,7 @@ async function startServer(): Promise<void> {
         deleteTokenHash: hashToken(deleteToken),
       };
 
-      records.set(mediaId, record);
-      await persistDataStore();
+      await saveMediaRecordDb(record);
 
       const origin = resolvePublicOrigin(req);
       const viewerUrl = `${origin}/v/${mediaId}`;
@@ -1553,7 +1920,6 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        // Magic-byte signature check prevents renamed non-media files
         const detected = await detectMediaSignature(uploadedPath);
         if (!detected || detected.kind !== claimedSpec.kind) {
           await unlinkIfExists(uploadedPath);
@@ -1565,7 +1931,6 @@ async function startServer(): Promise<void> {
         }
 
         const maxViews = parseMaxViewsInput(req.body?.maxViews);
-
         const rawNeverExpire = req.body?.neverExpire;
         const isNeverExpire =
           rawNeverExpire === 'true' || rawNeverExpire === '1' || rawNeverExpire === true;
@@ -1607,13 +1972,11 @@ async function startServer(): Promise<void> {
           deleteTokenHash: hashToken(deleteToken),
         };
 
-        records.set(id, record);
-        await persistDataStore();
+        await saveMediaRecordDb(record);
 
         const origin = resolvePublicOrigin(req);
         const viewerUrl = `${origin}/v/${id}`;
         const qrDataUrl = await generateQrDataUrl(viewerUrl);
-        // Non-counting preview grant so uploader's own preview stays at 0 views
         const previewGrant = issueViewGrant(id, true);
 
         res.status(201).json({
@@ -1627,7 +1990,6 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // Visitor access to /v/:id — accurately increments currentViews while Active
   app.get('/api/media/:id', async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1640,7 +2002,34 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const record = records.get(id);
+      let record = records.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_media WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            storedName: row.stored_name,
+            originalName: row.original_name,
+            mimeType: row.mime_type,
+            extension: row.extension,
+            kind: row.kind as MediaKind,
+            size: Number(row.size),
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+            expiresIn: row.expires_in as ExpirationKey,
+            currentViews: Number(row.current_views),
+            maxViews: row.max_views !== null ? Number(row.max_views) : null,
+            status: row.status as StoredStatus,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+            createdByCreator: Boolean(row.created_by_creator),
+            creatorIdHash: row.creator_id_hash,
+            deleteTokenHash: row.delete_token_hash,
+          };
+          records.set(id, record);
+        }
+      }
+
       if (!record) {
         res.status(404).json({
           code: 'NOT_FOUND',
@@ -1678,7 +2067,7 @@ async function startServer(): Promise<void> {
       if (!existsOnDisk) {
         record.status = 'deleted';
         record.deletedAt = new Date().toISOString();
-        await persistDataStore();
+        await saveMediaRecordDb(record);
         res.status(404).json({
           code: 'DELETED',
           error: 'هذا الملف غير متوفر أو تم حذفه.',
@@ -1697,8 +2086,7 @@ async function startServer(): Promise<void> {
       }
 
       record.currentViews += 1;
-      records.set(id, record);
-      await persistDataStore();
+      await saveMediaRecordDb(record);
 
       const origin = resolvePublicOrigin(req);
       const viewerUrl = `${origin}/v/${record.id}`;
@@ -1711,7 +2099,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Stream raw image or video safely with HTTP Range support for video seeking
   app.get('/api/media/:id/raw', async (req, res, next) => {
     try {
       const id = req.params.id;
@@ -1720,7 +2107,34 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const record = records.get(id);
+      let record = records.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_media WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            storedName: row.stored_name,
+            originalName: row.original_name,
+            mimeType: row.mime_type,
+            extension: row.extension,
+            kind: row.kind as MediaKind,
+            size: Number(row.size),
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+            expiresIn: row.expires_in as ExpirationKey,
+            currentViews: Number(row.current_views),
+            maxViews: row.max_views !== null ? Number(row.max_views) : null,
+            status: row.status as StoredStatus,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+            createdByCreator: Boolean(row.created_by_creator),
+            creatorIdHash: row.creator_id_hash,
+            deleteTokenHash: row.delete_token_hash,
+          };
+          records.set(id, record);
+        }
+      }
+
       if (!record || record.status === 'deleted') {
         res.status(404).json({ error: 'تم حذف هذا الملف نهائياً.' });
         return;
@@ -1738,7 +2152,6 @@ async function startServer(): Promise<void> {
       const isCreatorPreview =
         Boolean(grant?.isCreatorPreview) || isOwnedByCreator(record, creatorId);
 
-      // Creator thumbnails still load while paused; visitors are immediately blocked
       if (record.status === 'paused' && !isCreatorPreview) {
         res.status(423).json({
           code: 'PAUSED',
@@ -1792,7 +2205,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // High-resolution downloadable PNG QR code pointing to /v/:id
   app.get('/api/media/:id/qr.png', async (req, res, next) => {
     try {
       const id = req.params.id;
@@ -1800,7 +2212,34 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'الملف غير موجود.' });
         return;
       }
-      const record = records.get(id);
+      let record = records.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_media WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            storedName: row.stored_name,
+            originalName: row.original_name,
+            mimeType: row.mime_type,
+            extension: row.extension,
+            kind: row.kind as MediaKind,
+            size: Number(row.size),
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+            expiresIn: row.expires_in as ExpirationKey,
+            currentViews: Number(row.current_views),
+            maxViews: row.max_views !== null ? Number(row.max_views) : null,
+            status: row.status as StoredStatus,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+            createdByCreator: Boolean(row.created_by_creator),
+            creatorIdHash: row.creator_id_hash,
+            deleteTokenHash: row.delete_token_hash,
+          };
+          records.set(id, record);
+        }
+      }
+
       if (!record || record.status === 'deleted' || isExpired(record)) {
         res.status(404).json({ error: 'الملف غير موجود أو منتهي الصلاحية.' });
         return;
@@ -1828,7 +2267,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Downloadable vector SVG QR code pointing to /v/:id
   app.get('/api/media/:id/qr.svg', async (req, res, next) => {
     try {
       const id = req.params.id;
@@ -1836,7 +2274,34 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'الملف غير موجود.' });
         return;
       }
-      const record = records.get(id);
+      let record = records.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_media WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            storedName: row.stored_name,
+            originalName: row.original_name,
+            mimeType: row.mime_type,
+            extension: row.extension,
+            kind: row.kind as MediaKind,
+            size: Number(row.size),
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+            expiresIn: row.expires_in as ExpirationKey,
+            currentViews: Number(row.current_views),
+            maxViews: row.max_views !== null ? Number(row.max_views) : null,
+            status: row.status as StoredStatus,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+            createdByCreator: Boolean(row.created_by_creator),
+            creatorIdHash: row.creator_id_hash,
+            deleteTokenHash: row.delete_token_hash,
+          };
+          records.set(id, record);
+        }
+      }
+
       if (!record || record.status === 'deleted' || isExpired(record)) {
         res.status(404).json({ error: 'الملف غير موجود أو منتهي الصلاحية.' });
         return;
@@ -1863,7 +2328,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Per-file owner-token permanent media deletion (works from any device with the delete key)
   app.delete('/api/media/:id', deleteLimiter, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -1881,7 +2345,34 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const record = records.get(id);
+      let record = records.get(id);
+      if (!record && dbPool) {
+        const dbRes = await dbPool.query('SELECT * FROM frameqr_media WHERE id = $1', [id]);
+        if (dbRes.rows.length > 0) {
+          const row = dbRes.rows[0];
+          record = {
+            id: row.id,
+            storedName: row.stored_name,
+            originalName: row.original_name,
+            mimeType: row.mime_type,
+            extension: row.extension,
+            kind: row.kind as MediaKind,
+            size: Number(row.size),
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+            expiresIn: row.expires_in as ExpirationKey,
+            currentViews: Number(row.current_views),
+            maxViews: row.max_views !== null ? Number(row.max_views) : null,
+            status: row.status as StoredStatus,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+            createdByCreator: Boolean(row.created_by_creator),
+            creatorIdHash: row.creator_id_hash,
+            deleteTokenHash: row.delete_token_hash,
+          };
+          records.set(id, record);
+        }
+      }
+
       if (!record || record.status === 'deleted') {
         res.status(404).json({
           error: 'هذا الملف غير موجود أو تم حذفه مسبقاً.',
@@ -1907,7 +2398,6 @@ async function startServer(): Promise<void> {
     res.status(404).json({ error: 'المسار غير موجود.' });
   });
 
-  // Frontend mounting: Vite middleware in dev, static dist/ in production
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1920,11 +2410,12 @@ async function startServer(): Promise<void> {
     const indexHtml = path.resolve(distDir, 'index.html');
     app.use(express.static(distDir, { index: false }));
 
-    app.get('/v/:id', async (req, res) => {
-      const id = req.params.id;
-      const rec = ID_PATTERN.test(id) ? records.get(id) : undefined;
-      const status = !rec || rec.status === 'deleted' ? 404 : 200;
-      res.status(status).sendFile(indexHtml);
+    app.get('/v/:id', async (_req, res) => {
+      res.sendFile(indexHtml);
+    });
+
+    app.get('/qr/:id', async (_req, res) => {
+      res.sendFile(indexHtml);
     });
 
     app.get('*', (_req, res) => {
@@ -1932,7 +2423,6 @@ async function startServer(): Promise<void> {
     });
   }
 
-  // Unified API error handler (never exposes stack traces or internal paths)
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;
 
@@ -1968,8 +2458,9 @@ async function startServer(): Promise<void> {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`FrameQR listening on http://0.0.0.0:${PORT}`);
   });
-  // Allow long-running >1 GB streaming uploads/downloads without Node premature timeouts
   server.requestTimeout = 0;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 }
 
 void startServer();

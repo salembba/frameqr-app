@@ -13,6 +13,11 @@ function parseViewerId(pathname: string): string | null {
   return match ? match[1] : null;
 }
 
+function parseSavedQrId(pathname: string): string | null {
+  const match = /^\/qr\/([A-Za-z0-9_-]{8,32})\/?$/.exec(pathname);
+  return match ? match[1] : null;
+}
+
 function isManagePath(pathname: string): boolean {
   return /^\/manage\/?$/.test(pathname);
 }
@@ -176,6 +181,28 @@ export default function App() {
         onNavigateHome={handleNavigateHome}
         onDeleted={handleItemDeletedExternally}
       />
+    );
+  }
+
+  const savedQrId = parseSavedQrId(pathname);
+  if (savedQrId) {
+    return (
+      <div className="flex min-h-dvh flex-col bg-[#0b0f0d] text-[#f3f7f5]">
+        <Header
+          onNavigateHome={handleNavigateHome}
+          showNav
+          activeTab="website-qr"
+          onSelectTab={handleSelectTab}
+          showNewUploadAction
+        />
+        <WebsiteQrView key={`saved-${savedQrId}`} savedQrId={savedQrId} />
+        <footer className="mt-auto border-t border-[#1f2b25]">
+          <div className="mx-auto flex w-full max-w-5xl flex-col gap-1 px-4 py-5 text-xs text-[#76887e] sm:flex-row sm:items-center sm:justify-between sm:px-8">
+            <span>FrameQR — مشاركة الوسائط وتوليد أكواد QR</span>
+            <span>صور وفيديو حتى 2.5 جيجابايت · أكواد QR مخصصة بصيغة PNG و SVG</span>
+          </div>
+        </footer>
+      </div>
     );
   }
 

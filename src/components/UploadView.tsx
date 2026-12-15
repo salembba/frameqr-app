@@ -1074,28 +1074,6 @@ export function UploadView({
         </div>
       )}
 
-      {/* Quiet 3-column principles strip (unboxed, hairline divider) */}
-      <div className="mt-11 grid grid-cols-1 gap-6 border-t border-[#1f2b25] pt-7 sm:grid-cols-3 sm:gap-8">
-        <div>
-          <h2 className="text-sm font-medium text-[#f3f7f5]">فحص صارم للوسائط فقط</h2>
-          <p className="mt-1 text-[13px] leading-relaxed text-[#76887e]">
-            يتم التحقق من نوع الملف والامتداد والتوقيع الفعلي للبيانات منذ اللحظة الأولى. تُرفض ملفات SVG وأي ملف غير وسائط فوراً.
-          </p>
-        </div>
-        <div>
-          <h2 className="text-sm font-medium text-[#f3f7f5]">رفع متقطّع للملفات الكبيرة (&gt; 1 GB)</h2>
-          <p className="mt-1 text-[13px] leading-relaxed text-[#76887e]">
-            تُرسل الملفات عبر تدفق أجزاء آمن لا يستهلك ذاكرة الخادم، مع إمكانية الإيقاف المؤقت والاستئناف وروابط تحميل مباشر.
-          </p>
-        </div>
-        <div>
-          <h2 className="text-sm font-medium text-[#f3f7f5]">خصوصية كاملة وحذف فوري</h2>
-          <p className="mt-1 text-[13px] leading-relaxed text-[#76887e]">
-            روابط عشوائية غير قابلة للتخمين بدون تسجيل دخول، وقائمة إدارة تعرض روابطك المنشأة فقط مع حذف فوري.
-          </p>
-        </div>
-      </div>
-
       {/* Current-session uploads */}
       {sessionUploads.length > 0 && (
         <section

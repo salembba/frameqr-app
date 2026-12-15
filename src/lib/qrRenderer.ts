@@ -1,8 +1,17 @@
 import QRCode from 'qrcode';
+import { getPlatformSpec } from './platforms.ts';
+import type { PlatformId, PlatformSpec } from './platforms.ts';
 
 export type QrModuleStyle = 'square' | 'rounded' | 'dots';
 export type QrEyeStyle = 'square' | 'rounded' | 'dots';
-export type QrBadgeKind = 'none' | 'link' | 'download' | 'app' | 'media' | 'custom';
+export type QrBadgeKind =
+  | 'none'
+  | 'link'
+  | 'download'
+  | 'app'
+  | 'media'
+  | PlatformId
+  | 'custom';
 
 export interface QrStyleOptions {
   fgColor: string;
@@ -34,13 +43,17 @@ export interface BadgeMeta {
   shortText: string;
 }
 
-// Strictly generic, non-branded badge options (zero third-party logos or trademarks)
+// Generic non-branded + clean geometric platform badge options
 export const GENERIC_BADGES: readonly BadgeMeta[] = [
   { id: 'none', label: 'بدون شارة', shortText: '' },
   { id: 'link', label: 'رابط', shortText: 'رابط' },
   { id: 'download', label: 'تحميل', shortText: 'تحميل' },
   { id: 'app', label: 'تطبيق', shortText: 'تطبيق' },
   { id: 'media', label: 'وسائط', shortText: 'وسائط' },
+  { id: 'facebook', label: 'Facebook', shortText: '' },
+  { id: 'instagram', label: 'Instagram', shortText: '' },
+  { id: 'x', label: 'X', shortText: '' },
+  { id: 'youtube', label: 'YouTube', shortText: '' },
   { id: 'custom', label: 'نص مخصص', shortText: '' },
 ];
 
@@ -214,8 +227,8 @@ function isInsideOverlay(row: number, col: number, box: CenterOverlayBox): boole
   );
 }
 
-// Generic 24x24 Lucide-compatible vector paths (no external brand logos)
-function getBadgeIconPaths(badge: QrBadgeKind): string[] {
+// Generic 24x24 geometric vector paths (shared single source of truth)
+function getGenericBadgeIconPaths(badge: QrBadgeKind): readonly string[] {
   switch (badge) {
     case 'link':
       return [
@@ -243,6 +256,149 @@ function getBadgeIconPaths(badge: QrBadgeKind): string[] {
     default:
       return [];
   }
+}
+
+function buildPlatformSvgMarkup(
+  platform: PlatformSpec,
+  cx: number,
+  cy: number,
+  bw: number
+): string {
+  const iconScale = (bw * 0.72) / 24;
+  const offsetX = cx - 12 * iconScale;
+  const offsetY = cy - 12 * iconScale;
+  const parts: string[] = [];
+  const bg = platform.bgShape;
+  const gradId = `frameqr-grad-${platform.id}`;
+
+  if (bg.gradientStops && bg.gradientStops.length > 0) {
+    parts.push('<defs>');
+    parts.push(`<linearGradient id="${gradId}" x1="0%" y1="100%" x2="100%" y2="0%">`);
+    for (const stop of bg.gradientStops) {
+      parts.push(`<stop offset="${stop.offset}" stop-color="${stop.color}" />`);
+    }
+    parts.push('</linearGradient>');
+    parts.push('</defs>');
+  }
+
+  parts.push(
+    `<g transform="translate(${offsetX.toFixed(3)}, ${offsetY.toFixed(3)}) scale(${iconScale.toFixed(4)})">`
+  );
+
+  const bgFill = bg.gradientStops ? `url(#${gradId})` : bg.fill || '#000000';
+  if (bg.kind === 'circle') {
+    parts.push(`<circle cx="${bg.cx ?? 12}" cy="${bg.cy ?? 12}" r="${bg.r ?? 11}" fill="${bgFill}" />`);
+  } else {
+    parts.push(
+      `<rect x="${bg.x ?? 1}" y="${bg.y ?? 1}" width="${bg.width ?? 22}" height="${bg.height ?? 22}" rx="${bg.rx ?? 5}" fill="${bgFill}" />`
+    );
+  }
+
+  for (const layer of platform.layers) {
+    const fillAttr = layer.fill ? ` fill="${layer.fill}"` : ' fill="none"';
+    const strokeAttr = layer.stroke
+      ? ` stroke="${layer.stroke}" stroke-width="${layer.strokeWidth ?? 1.8}" stroke-linecap="round" stroke-linejoin="round"`
+      : '';
+    if (layer.kind === 'path' && layer.d) {
+      parts.push(`<path d="${layer.d}"${fillAttr}${strokeAttr} />`);
+    } else if (layer.kind === 'rect') {
+      parts.push(
+        `<rect x="${layer.x ?? 0}" y="${layer.y ?? 0}" width="${layer.width ?? 0}" height="${layer.height ?? 0}" rx="${layer.rx ?? 0}"${fillAttr}${strokeAttr} />`
+      );
+    } else if (layer.kind === 'circle') {
+      parts.push(
+        `<circle cx="${layer.cx ?? 12}" cy="${layer.cy ?? 12}" r="${layer.r ?? 1}"${fillAttr}${strokeAttr} />`
+      );
+    }
+  }
+
+  parts.push('</g>');
+  return parts.join('');
+}
+
+function drawPlatformOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  platform: PlatformSpec,
+  cx: number,
+  cy: number,
+  bw: number
+): void {
+  const iconScale = (bw * 0.72) / 24;
+  const offsetX = cx - 12 * iconScale;
+  const offsetY = cy - 12 * iconScale;
+  const bg = platform.bgShape;
+
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(iconScale, iconScale);
+
+  if (bg.gradientStops && bg.gradientStops.length > 0) {
+    const grad = ctx.createLinearGradient(0, 24, 24, 0);
+    for (const stop of bg.gradientStops) {
+      grad.addColorStop(parseFloat(stop.offset) / 100, stop.color);
+    }
+    ctx.fillStyle = grad;
+  } else {
+    ctx.fillStyle = bg.fill || '#000000';
+  }
+
+  if (bg.kind === 'circle') {
+    ctx.beginPath();
+    ctx.arc(bg.cx ?? 12, bg.cy ?? 12, bg.r ?? 11, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    drawRoundedRectPath(ctx, bg.x ?? 1, bg.y ?? 1, bg.width ?? 22, bg.height ?? 22, bg.rx ?? 5);
+    ctx.fill();
+  }
+
+  for (const layer of platform.layers) {
+    if (layer.kind === 'path' && layer.d) {
+      const path = new Path2D(layer.d);
+      if (layer.fill) {
+        ctx.fillStyle = layer.fill;
+        ctx.fill(path);
+      }
+      if (layer.stroke) {
+        ctx.strokeStyle = layer.stroke;
+        ctx.lineWidth = layer.strokeWidth ?? 1.8;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke(path);
+      }
+    } else if (layer.kind === 'rect') {
+      drawRoundedRectPath(
+        ctx,
+        layer.x ?? 0,
+        layer.y ?? 0,
+        layer.width ?? 0,
+        layer.height ?? 0,
+        layer.rx ?? 0
+      );
+      if (layer.fill) {
+        ctx.fillStyle = layer.fill;
+        ctx.fill();
+      }
+      if (layer.stroke) {
+        ctx.strokeStyle = layer.stroke;
+        ctx.lineWidth = layer.strokeWidth ?? 1.8;
+        ctx.stroke();
+      }
+    } else if (layer.kind === 'circle') {
+      ctx.beginPath();
+      ctx.arc(layer.cx ?? 12, layer.cy ?? 12, layer.r ?? 1, 0, Math.PI * 2);
+      if (layer.fill) {
+        ctx.fillStyle = layer.fill;
+        ctx.fill();
+      }
+      if (layer.stroke) {
+        ctx.strokeStyle = layer.stroke;
+        ctx.lineWidth = layer.strokeWidth ?? 1.8;
+        ctx.stroke();
+      }
+    }
+  }
+
+  ctx.restore();
 }
 
 export function buildStyledQrSvg(value: string, rawOptions: QrStyleOptions): string {
@@ -318,50 +474,56 @@ export function buildStyledQrSvg(value: string, rawOptions: QrStyleOptions): str
     }
   }
 
-  // Render optional generic non-branded center badge overlay
+  // Render optional center badge overlay
   if (box.enabled) {
     const bx = margin + box.startMod;
     const by = margin + box.startMod;
     const bw = box.spanMod;
     const pad = 0.28;
     const rx = Math.min(1.2, bw * 0.18);
+    const cx = bx + bw / 2;
+    const cy = by + bw / 2;
+
+    const platform = getPlatformSpec(options.badge);
 
     // Clean cutout frame matching background color
     parts.push(
       `<rect x="${bx}" y="${by}" width="${bw}" height="${bw}" rx="${rx}" fill="${bgColor}" />`
     );
-    parts.push(
-      `<rect x="${bx + pad}" y="${by + pad}" width="${bw - pad * 2}" height="${bw - pad * 2}" rx="${Math.max(0.4, rx - 0.15)}" fill="${bgColor}" stroke="${fgColor}" stroke-width="0.22" />`
-    );
 
-    const iconPaths = getBadgeIconPaths(options.badge);
-    const cx = bx + bw / 2;
-    const cy = by + bw / 2;
-
-    if (iconPaths.length > 0) {
-      const iconScale = (bw * 0.44) / 24;
-      const iconOffsetX = cx - 12 * iconScale;
-      const iconOffsetY = box.label ? cy - 15 * iconScale : cy - 12 * iconScale;
+    if (platform) {
+      parts.push(buildPlatformSvgMarkup(platform, cx, cy, bw));
+    } else {
       parts.push(
-        `<g transform="translate(${iconOffsetX.toFixed(3)}, ${iconOffsetY.toFixed(3)}) scale(${iconScale.toFixed(4)})" fill="none" stroke="${fgColor}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">`
+        `<rect x="${bx + pad}" y="${by + pad}" width="${bw - pad * 2}" height="${bw - pad * 2}" rx="${Math.max(0.4, rx - 0.15)}" fill="${bgColor}" stroke="${fgColor}" stroke-width="0.22" />`
       );
-      for (const d of iconPaths) {
-        parts.push(`<path d="${d}" />`);
-      }
-      parts.push('</g>');
 
-      if (box.label) {
-        const fontSize = Math.max(0.85, bw * 0.19);
+      const iconPaths = getGenericBadgeIconPaths(options.badge);
+      if (iconPaths.length > 0) {
+        const iconScale = (bw * (box.label ? 0.44 : 0.54)) / 24;
+        const iconOffsetX = cx - 12 * iconScale;
+        const iconOffsetY = box.label ? cy - 15 * iconScale : cy - 12 * iconScale;
         parts.push(
-          `<text x="${cx}" y="${by + bw - bw * 0.2}" text-anchor="middle" font-family="IBM Plex Sans Arabic, system-ui, sans-serif" font-size="${fontSize.toFixed(3)}" font-weight="700" fill="${fgColor}">${escapeXml(box.label)}</text>`
+          `<g transform="translate(${iconOffsetX.toFixed(3)}, ${iconOffsetY.toFixed(3)}) scale(${iconScale.toFixed(4)})" fill="none" stroke="${fgColor}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">`
+        );
+        for (const d of iconPaths) {
+          parts.push(`<path d="${d}" />`);
+        }
+        parts.push('</g>');
+
+        if (box.label) {
+          const fontSize = Math.max(0.85, bw * 0.19);
+          parts.push(
+            `<text x="${cx}" y="${by + bw - bw * 0.2}" text-anchor="middle" font-family="IBM Plex Sans Arabic, system-ui, sans-serif" font-size="${fontSize.toFixed(3)}" font-weight="700" fill="${fgColor}">${escapeXml(box.label)}</text>`
+          );
+        }
+      } else if (box.label) {
+        const len = box.label.length;
+        const fontSize = Math.max(0.75, Math.min(bw * 0.24, (bw * 1.45) / Math.max(3, len)));
+        parts.push(
+          `<text x="${cx}" y="${cy + fontSize * 0.34}" text-anchor="middle" font-family="IBM Plex Sans Arabic, system-ui, sans-serif" font-size="${fontSize.toFixed(3)}" font-weight="700" fill="${fgColor}">${escapeXml(box.label)}</text>`
         );
       }
-    } else if (box.label) {
-      const len = box.label.length;
-      const fontSize = Math.max(0.75, Math.min(bw * 0.24, (bw * 1.45) / Math.max(3, len)));
-      parts.push(
-        `<text x="${cx}" y="${cy + fontSize * 0.34}" text-anchor="middle" font-family="IBM Plex Sans Arabic, system-ui, sans-serif" font-size="${fontSize.toFixed(3)}" font-weight="700" fill="${fgColor}">${escapeXml(box.label)}</text>`
-      );
     }
   }
 
@@ -485,71 +647,76 @@ export async function renderStyledQrPngBlob(
     }
   }
 
-  // Generic badge overlay
+  // Center badge overlay
   if (box.enabled) {
     const bx = (margin + box.startMod) * unitPx;
     const by = (margin + box.startMod) * unitPx;
     const bw = box.spanMod * unitPx;
     const pad = 0.28 * unitPx;
     const rx = Math.min(1.2 * unitPx, bw * 0.18);
+    const cx = bx + bw / 2;
+    const cy = by + bw / 2;
+
+    const platform = getPlatformSpec(options.badge);
 
     ctx.fillStyle = bgColor;
     drawRoundedRectPath(ctx, bx, by, bw, bw, rx);
     ctx.fill();
 
-    ctx.strokeStyle = fgColor;
-    ctx.lineWidth = 0.22 * unitPx;
-    drawRoundedRectPath(
-      ctx,
-      bx + pad,
-      by + pad,
-      bw - pad * 2,
-      bw - pad * 2,
-      Math.max(0.4 * unitPx, rx - 0.15 * unitPx)
-    );
-    ctx.fill();
-    ctx.stroke();
-
-    const iconPaths = getBadgeIconPaths(options.badge);
-    const cx = bx + bw / 2;
-    const cy = by + bw / 2;
-
-    if (iconPaths.length > 0) {
-      const iconScale = (bw * 0.44) / 24;
-      const iconOffsetX = cx - 12 * iconScale;
-      const iconOffsetY = box.label ? cy - 15 * iconScale : cy - 12 * iconScale;
-
-      ctx.save();
-      ctx.translate(iconOffsetX, iconOffsetY);
-      ctx.scale(iconScale, iconScale);
+    if (platform) {
+      drawPlatformOnCanvas(ctx, platform, cx, cy, bw);
+    } else {
       ctx.strokeStyle = fgColor;
-      ctx.lineWidth = 2.1;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const d of iconPaths) {
-        ctx.stroke(new Path2D(d));
-      }
-      ctx.restore();
+      ctx.lineWidth = 0.22 * unitPx;
+      drawRoundedRectPath(
+        ctx,
+        bx + pad,
+        by + pad,
+        bw - pad * 2,
+        bw - pad * 2,
+        Math.max(0.4 * unitPx, rx - 0.15 * unitPx)
+      );
+      ctx.fill();
+      ctx.stroke();
 
-      if (box.label) {
-        const fontSize = Math.max(0.85 * unitPx, bw * 0.19);
+      const iconPaths = getGenericBadgeIconPaths(options.badge);
+      if (iconPaths.length > 0) {
+        const iconScale = (bw * (box.label ? 0.44 : 0.54)) / 24;
+        const iconOffsetX = cx - 12 * iconScale;
+        const iconOffsetY = box.label ? cy - 15 * iconScale : cy - 12 * iconScale;
+
+        ctx.save();
+        ctx.translate(iconOffsetX, iconOffsetY);
+        ctx.scale(iconScale, iconScale);
+        ctx.strokeStyle = fgColor;
+        ctx.lineWidth = 2.1;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const d of iconPaths) {
+          ctx.stroke(new Path2D(d));
+        }
+        ctx.restore();
+
+        if (box.label) {
+          const fontSize = Math.max(0.85 * unitPx, bw * 0.19);
+          ctx.fillStyle = fgColor;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'alphabetic';
+          ctx.font = `700 ${fontSize}px "IBM Plex Sans Arabic", system-ui, sans-serif`;
+          ctx.fillText(box.label, cx, by + bw - bw * 0.2);
+        }
+      } else if (box.label) {
+        const len = box.label.length;
+        const fontSize = Math.max(
+          0.75 * unitPx,
+          Math.min(bw * 0.24, (bw * 1.45) / Math.max(3, len))
+        );
         ctx.fillStyle = fgColor;
         ctx.textAlign = 'center';
-        ctx.textBaseline = 'alphabetic';
+        ctx.textBaseline = 'middle';
         ctx.font = `700 ${fontSize}px "IBM Plex Sans Arabic", system-ui, sans-serif`;
-        ctx.fillText(box.label, cx, by + bw - bw * 0.2);
+        ctx.fillText(box.label, cx, cy);
       }
-    } else if (box.label) {
-      const len = box.label.length;
-      const fontSize = Math.max(
-        0.75 * unitPx,
-        Math.min(bw * 0.24, (bw * 1.45) / Math.max(3, len))
-      );
-      ctx.fillStyle = fgColor;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = `700 ${fontSize}px "IBM Plex Sans Arabic", system-ui, sans-serif`;
-      ctx.fillText(box.label, cx, cy);
     }
   }
 
